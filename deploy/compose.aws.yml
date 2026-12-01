@@ -11,7 +11,7 @@
 services:
 
   worker:
-    image: ${RUNTIME_IMAGE:-aodt-sim-runtime:latest}
+    image: ${RUNTIME_IMAGE:-aodt-sim-runtime:1.6.0}
     pull_policy: ${RUNTIME_IMAGE_PULL_POLICY:-missing}
     restart: unless-stopped
     ports:
@@ -48,7 +48,7 @@ services:
         condition: service_completed_successfully
 
   gis-worker:
-    image: ${GIS_WORKER_IMAGE:-aodt-gis:latest}
+    image: ${GIS_WORKER_IMAGE:-aodt-gis:1.6.0}
     command: ["bash", "-c", "exec aodt-gis-worker --temporal-host $${TEMPORAL_HOST}"]
     environment:
       TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}

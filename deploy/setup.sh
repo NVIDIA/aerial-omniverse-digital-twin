@@ -24,5 +24,5 @@ if [[ ! -v AODT_REGISTRY ]]; then
     AODT_REGISTRY=
 fi
 if [[ ! -v AODT_VERSION_TAG ]]; then
-    AODT_VERSION_TAG=38eeac90
+    AODT_VERSION_TAG=1.6.0
 fi

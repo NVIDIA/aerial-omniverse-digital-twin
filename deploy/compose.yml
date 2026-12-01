@@ -21,10 +21,10 @@
 # multiple users run compose on the same host.
 #
 # Environment variables:
-#   RUNTIME_IMAGE         — sim worker image to run. Defaults to aodt-sim-runtime:latest.
+#   RUNTIME_IMAGE         — sim worker image to run. Defaults to aodt-sim-runtime:1.6.0
 #   RUNTIME_IMAGE_PULL_POLICY — compose pull policy for the sim worker image.
 #                          Defaults to "missing"; set to "always" to force a pull.
-#   GIS_WORKER_IMAGE      — gis worker image to run. Defaults to aodt-gis:latest.
+#   GIS_WORKER_IMAGE      — gis worker image to run. Defaults to aodt-gis:1.6.0
 #   SERVER_IP             — public IP of this machine. Set by up.sh. Used in
 #                          AODT_PUBLIC_S3_ENDPOINT and Versity WebUI gateway/CORS URLs.
 #   AODT_S3_API_PORT      — host port for the local S3 API (default: 9000).
@@ -43,7 +43,7 @@
 services:
 
   worker:
-    image: ${RUNTIME_IMAGE:-aodt-sim-runtime:latest}
+    image: ${RUNTIME_IMAGE:-aodt-sim-runtime:1.6.0}
     pull_policy: ${RUNTIME_IMAGE_PULL_POLICY:-missing}
     restart: unless-stopped
     environment:
@@ -92,7 +92,7 @@ services:
   # Temporal worker that executes GIS prepare-map workflows.
 
   gis-worker:
-    image: ${GIS_WORKER_IMAGE:-aodt-gis:latest}
+    image: ${GIS_WORKER_IMAGE:-aodt-gis:1.6.0}
     command: ["bash", "-c", "exec aodt-gis-worker --temporal-host $${TEMPORAL_HOST}"]
     environment:
       TEMPORAL_HOST: ${TEMPORAL_HOST:-temporal:7233}
