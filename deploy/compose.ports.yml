@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Host-port bindings for local development.
+#
+# Merged by deploy/up.sh on top of compose.yml so that local S3 and Nessie are
+# reachable from the host machine (browser, CLI tools, presigned URLs).
+#
+# Do NOT include this file in CI pipelines or test scripts — those run on a
+# shared host where binding fixed ports causes conflicts between parallel jobs.
+# All inter-container traffic uses Docker service names (local-s3:9000, etc.) and
+# needs no host-port exposure.
+#
+# Usage (up.sh handles this automatically):
+#   docker compose -f deploy/compose.yml -f deploy/compose.ports.yml up -d ...
+#
+# Override ports if the defaults conflict on your machine:
+#   AODT_S3_API_PORT=19000 AODT_S3_WEBUI_PORT=19001 NESSIE_PORT=29120 ./deploy/up.sh
+
+services:
+  worker:
+    ports:
+      - "50051:50051"
+      - "${AODT_UCX_PORT:-13337}:${AODT_UCX_PORT:-13337}"
+      - "${AODT_UCX_WORKER_PORTS:-13338-13350}:${AODT_UCX_WORKER_PORTS:-13338-13350}"
+
+  local-s3:
+    ports:
+      # Publish local S3 on the host so Nessie can advertise a hostname that is
+      # reachable both from inside Docker and from external clients.
+      - "${AODT_S3_API_PORT:-9000}:9000"
+      - "${AODT_S3_WEBUI_PORT:-9001}:9001"
+
+  nessie:
+    ports:
+      - "${NESSIE_PORT:-19120}:19120"

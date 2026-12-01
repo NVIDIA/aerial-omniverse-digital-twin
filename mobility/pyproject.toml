@@ -1,0 +1,102 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asim-mobility"
+version = "1.6.0"
+description = "Mobility model (users, scatterers, trajectories) for AODT"
+requires-python = ">=3.10"
+# This library owns these versions. Consumers (sim/, gis/) are expected to match
+# them, not the other way round. Floors are what the code is known to work
+# against; ceilings exclude the next major, which has not been validated.
+dependencies = [
+    "numpy>=2.2.6,<3",
+    "scipy>=1.15.3,<2",
+    "trimesh>=4.7.0,<5",
+    "pyproj>=3.3.0,<4",
+    "gpxpy>=1.6.2,<2",
+    # module-scope import; installs anywhere, only needs CUDA at device-creation time
+    "warp-lang>=1.11.0,<2",
+]
+
+[project.optional-dependencies]
+# tools for working ON the library (pip install -e ".[dev]"); using it needs
+# only the dependencies above
+dev = [
+    "pytest",
+    "pytest-cov",
+    "black",
+    "flake8",
+    "pylint",
+    "mypy",
+]
+
+[tool.setuptools]
+zip-safe = false
+
+[tool.setuptools.packages.find]
+include = ["mobility_model*"]
+
+[tool.setuptools.package-data]
+mobility_model = ["py.typed"]
+
+[tool.black]
+target-version = ["py310"]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: requires a CUDA device (warp kernels)",
+]
+
+[tool.mypy]
+strict = true
+# keep the cache out of the repo (which may be a read-only container mount)
+cache_dir = "~/.mypy_cache"
+# stricter than `strict`: no Any in decorated defs or explicit annotations
+disallow_any_decorated = true
+disallow_any_explicit = true
+ignore_missing_imports = true
+# warp kernels are not statically typeable
+exclude = '.*rrt_warp\.py$'
+
+[[tool.mypy.overrides]]
+module = "mobility_model.engines.rrt.rrt_warp"
+ignore_errors = true
+follow_imports = "skip"
+
+# the AODT adapter bridges to untyped pybind types (aodt.mobility); everything
+# it touches is Any, so strict mode has nothing to check there
+[[tool.mypy.overrides]]
+module = "mobility_model.adapters.aodt"
+disallow_any_explicit = false
+disallow_any_decorated = false
+
+[tool.pylint.main]
+# pxr is imported only inside the AODT devel container; aodt only where the
+# AODT adapter actually runs (also the devel container)
+ignored-modules = ["pxr", "aodt", "aodt.mobility", "aodt.utils"]
+
+[tool.pylint.design]
+# numeric code passes many arrays around; the defaults are tuned for OO code
+max-args = 10
+max-positional-arguments = 10
+max-locals = 50
+max-statements = 100
+
+[tool.pylint."messages control"]
+# f-string logging is used on purpose; import order is not enforced (no isort)
+disable = [
+    "logging-fstring-interpolation",
+    "logging-format-interpolation",
+    "wrong-import-order",
+]
+
+[tool.pylint.format]
+# the SPDX copyright line of the licence header may exceed the limit
+ignore-long-lines = "^\\s*(# )?<?https?://\\S+>?$|^# SPDX-FileCopyrightText: "

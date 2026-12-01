@@ -1,0 +1,103 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["scikit-build-core>=1.0", "pybind11>=3.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+# Distribution and import name are both aodt_client.
+name = "aodt_client"
+# Keep in sync with the AODT release version (worker/manifest.yaml, fern/docs.yml).
+version = "1.6.0"
+description = "NVIDIA Aerial Omniverse Digital Twin (AODT) client — configure and run AODT simulations over gRPC"
+readme = "README_PYPI.md"
+license = { text = "Apache-2.0" }
+# The wheel's dist-info/licenses/ receives the repository LICENSE and client/THIRD_PARTY_NOTICES.txt from the CMake
+# install rules (CMakeLists.txt, "License files in the wheel"); license-files cannot name the repository root.
+authors = [{ name = "NVIDIA Corporation" }]
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Telecommunications Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.optional-dependencies]
+analysis = [
+    "pandas",
+    "duckdb",
+    "pyiceberg[pyarrow,s3fs]",
+    "matplotlib",
+]
+
+[project.urls]
+Homepage = "https://docs.nvidia.com/aerial/aodt"
+Documentation = "https://docs.nvidia.com/aerial/aodt/client-installation"
+Source = "https://github.com/NVIDIA/aerial-omniverse-digital-twin"
+Issues = "https://github.com/NVIDIA/aerial-omniverse-digital-twin/issues"
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+# All Python files are installed via CMake install() commands
+wheel.packages = []
+sdist.include = ["_build_metadata.py"]
+
+[[tool.dynamic-metadata]]
+provider = { path = ".", module = "_build_metadata" }
+core = ["numpy", "pyyaml", "omegaconf"]
+
+# ---- Wheel building (cibuildwheel) ----
+#
+# Portable-wheel strategy: build against the oldest supported
+# runtime, vendor non-system libraries into the wheel, let the wheel tag gate
+# installs. cibuildwheel automates this per platform:
+#   Linux   — manylinux_2_28 container + auditwheel (gRPC built by before-all script)
+#   Windows — vcpkg static triplet + delvewheel
+#   macOS   — vcpkg static triplet (arm64-osx-13) on an Apple Silicon shell runner
+#             (macOS wheels cannot be cross-compiled)
+
+[tool.cibuildwheel]
+build = "cp311-* cp312-* cp313-* cp314-* cp314t-*"
+build-frontend = "build"
+test-command = 'python -I "{package}/tests/wheel_smoke.py"'
+
+[tool.cibuildwheel.linux]
+# Run cibuildwheel from the REPO ROOT (`cibuildwheel client`) so {project} is the
+# repo root and the gRPC install script is visible inside the build container.
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "bash {project}/internal/ci/install_grpc_manylinux.sh"
+environment = { LD_LIBRARY_PATH = "/usr/local/lib64:/usr/local/lib", PKG_CONFIG_PATH = "/usr/local/lib64/pkgconfig:/usr/local/lib/pkgconfig", CMAKE_ARGS = "-DCUDAToolkit_ROOT=/usr/local/cuda" }
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
+# Expects vcpkg at %VCPKG_ROOT% (CI job bootstraps it) with grpc/protobuf/pybind11
+# installed for the x64-windows-static-md triplet (static gRPC → nothing left for
+# delvewheel to vendor). The Microsoft Visual C++ runtime (msvcp140.dll) is not
+# vendored: it is Microsoft's, and users have it from the Visual C++ Redistributable.
+environment = { CMAKE_ARGS = "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DVCPKG_HOST_TRIPLET=x64-windows" }
+before-build = "pip install delvewheel"
+repair-wheel-command = "delvewheel repair --no-dll msvcp140.dll -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.macos]
+# Runs on an Apple Silicon Mac (the macos-tagged CI runner, or by hand).
+# gRPC/protobuf come from vcpkg as static libraries built for macOS 13.0 with
+# the arm64-osx-13 triplet: Homebrew bottles are built for the host OS version
+# and would raise the wheel's real deployment floor (delocate refuses to tag
+# the wheel below their minimum). With static linking nothing is bundled, so
+# the wheel keeps the macosx_13_0 tag regardless of the build host.
+# Requires VCPKG_ROOT in the environment, e.g. `export VCPKG_ROOT=~/vcpkg`;
+# the before-all script clones and bootstraps vcpkg there if missing.
+archs = ["arm64"]
+before-all = "bash {project}/internal/ci/install_grpc_macos.sh"
+environment = { MACOSX_DEPLOYMENT_TARGET = "13.0", CMAKE_ARGS = "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=arm64-osx-13 -DVCPKG_HOST_TRIPLET=arm64-osx-13" }

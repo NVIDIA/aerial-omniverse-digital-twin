@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=42", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aodt"
+version = "1.6.0"
+description = "Aerial Omniverse Digital Twin (AODT) Package"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "tzlocal>=5.2",
+    "clickhouse-driver>=0.2.9",
+    "cupy-cuda12x>=13.4.1",
+    "orjson>=3.11.6",
+    "numpy>=2.2.0",
+]
+
+[tool.setuptools]
+zip-safe = false
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aodt*"]
+namespaces = true
+
+# platform specific
+[tool.bdist_wheel]
+universal = false

@@ -1,0 +1,78 @@
+{
+  "aerial_gnb_carrier_freq": {
+    "displayName": "Carrier frequency",
+    "doc": "Central frequency for the component carrier in MHz.",
+    "value": 3600
+  },
+  "aerial_gnb_height": {
+    "displayName": "Height (m)",
+    "doc": "Height of the antenna panel from RU base",
+    "value": 2.5
+  },
+  "aerial_gnb_mech_azimuth": {
+    "displayName": "Mech. Azimuth (degrees)",
+    "doc": "Azimuth angle for the deployed boresight",
+    "value": 0
+  },
+  "aerial_gnb_mech_tilt": {
+    "displayName": "Mech. Tilt (degrees)",
+    "doc": "Tilt angle for the deployed boresight",
+    "value": 0
+  },
+  "aerial_gnb_panel_type": {
+    "displayName": "Panel Type",
+    "doc": "Type of installed antenna panel",
+    "value": 0
+  },
+  "aerial_gnb_radiated_power": {
+    "displayName": "Radiated Power (dBm)",
+    "doc": "Total radiated power per component carrier in dBm",
+    "value": 43
+  },
+  "aerial_gnb_fft_size": {
+    "displayName": "Waveform FFT size",
+    "doc": "Number of points in the FFT of the OFDM waveform",
+    "value": 4096
+  },
+  "aerial_gnb_subcarrier_spacing": {
+    "displayName": "Sub-carrier spacing",
+    "doc": "Sub-carrier spacing in kHz",
+    "value": 30.0
+  },
+  "height_m": {
+    "displayName": "Height (m)",
+    "value": 1.5
+  },
+  "radius_m": {
+    "displayName": "Receiver Radius (m)",
+    "value": 2.0
+  },
+  "xformOp_rotateXYZ": {
+    "value": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    }
+  },
+  "xformOp_scale": {
+    "value": {
+      "x": 1,
+      "y": 1,
+      "z": 1
+    }
+  },
+  "xformOp_translate": {
+    "value": {
+      "x": 0,
+      "y": 0,
+      "z": 125
+    }
+  },
+  "xformOpOrder": {
+    "value": [
+      "xformOp:translate",
+      "xformOp:rotateXYZ",
+      "xformOp:scale"
+    ]
+  }
+}
