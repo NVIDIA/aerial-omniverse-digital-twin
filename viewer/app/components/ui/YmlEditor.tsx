@@ -10,7 +10,7 @@ import {
   SIMULATION_LOADED_EVENT,
   applyAndLoadSimulation,
 } from "~/managers/ymlConfigLoader";
-import { minioClient } from "@/services/database";
+import { s3Client } from "@/services/database";
 
 const LOCAL_STORAGE_KEY = "yml-editor-content";
 const LOCAL_STORAGE_FILENAME_KEY = "yml-editor-filename";
@@ -165,7 +165,7 @@ export const YmlEditor: React.FC<YmlEditorProps> = ({
         setHasFile(true);
       }
       setIsSaved(true);
-      setSelectedSimId(minioClient.getCurrentDatabase());
+      setSelectedSimId(s3Client.getCurrentDatabase());
       // A successful load supersedes any stale preview/apply error banner.
       setLoadError(null);
     };
@@ -219,9 +219,9 @@ export const YmlEditor: React.FC<YmlEditorProps> = ({
     if (!isOpen) return;
     // Reflect the currently loaded sim (set by Settings Load or a prior Apply)
     // so this dropdown stays in sync with the Settings pane.
-    setSelectedSimId(minioClient.getCurrentDatabase());
+    setSelectedSimId(s3Client.getCurrentDatabase());
     let cancelled = false;
-    minioClient
+    s3Client
       .listSimulationIds()
       .then((ids) => !cancelled && setSimIds(ids))
       .catch(() => !cancelled && setSimIds([]));
@@ -238,7 +238,7 @@ export const YmlEditor: React.FC<YmlEditorProps> = ({
     setLoadError(null);
     if (!simId) return;
     try {
-      const text = await minioClient.fetchSimConfigYaml(simId);
+      const text = await s3Client.fetchSimConfigYaml(simId);
       // Ignore stale responses if the user has since picked another sim.
       if (requestId !== selectRequestRef.current) return;
       if (!text) {
@@ -321,7 +321,7 @@ export const YmlEditor: React.FC<YmlEditorProps> = ({
     setIsSaved(true);
   }, [content, filename]);
 
-  // Apply the previewed YAML: load its map + telemetry, same as Settings → Load.
+  // Apply the previewed YAML: load its map + simulation results, same as Settings → Load.
   const handleApply = useCallback(async () => {
     let simId: string;
     try {
@@ -571,7 +571,7 @@ export const YmlEditor: React.FC<YmlEditorProps> = ({
                     ? "bg-[#76B900]/50 text-black/50 cursor-default"
                     : "bg-[#76B900] hover:bg-[#6BA000] text-black"
                 }`}
-                title="Load this simulation's map and telemetry"
+                title="Load this simulation's map and simulation results"
               >
                 {isApplying ? "Loading…" : "Load"}
               </button>

@@ -48,8 +48,11 @@ export const createCameraSlice = (
     if (entity.position) {
       // If position is a Property, get its value at current time
       if (typeof entity.position.getValue === "function") {
-        const currentTime = viewer.clock.currentTime.toString();
-        entityPosition = entity.position.getValue(currentTime);
+        // Pass the JulianDate itself. A string time makes
+        // SampledPositionProperty's binary search compare against NaN and
+        // return an arbitrary (middle) sample, so a moving UE or scatterer
+        // was zoomed to a point away from where it is drawn.
+        entityPosition = entity.position.getValue(viewer.clock.currentTime);
       } else {
         entityPosition = entity.position;
       }

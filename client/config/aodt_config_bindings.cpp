@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "aodt_config.hpp"
 #include <pybind11/operators.h>
@@ -20,8 +22,8 @@ PYBIND11_MODULE(_config, m) {
       m, "S3Config",
       "S3 connection credentials, reusable across calls.\n\n"
       "Example:\n"
-      "    s3 = S3Config(bucket='warehouse', provider='minio',\n"
-      "                 endpoint_url='http://localhost:9002')")
+      "    s3 = S3Config(bucket='warehouse', provider='s3compatible',\n"
+      "                 endpoint_url='http://localhost:9000')")
       .def(py::init([](const std::string &bucket, const std::string &provider,
                        const std::string &endpoint_url,
                        const std::string &access_key,
@@ -51,15 +53,13 @@ PYBIND11_MODULE(_config, m) {
   //=========================================================================
 
   py::enum_<SimMode>(m, "SimMode", "Simulation mode")
-      .value("EM", SimMode::EM, "Electromagnetic mode (duration-based)")
-      .value("RAN", SimMode::RAN, "RAN mode (slot-based)")
+      .value("EM", SimMode::EM, "Electromagnetic mode")
       .export_values();
 
   py::enum_<DBTable>(m, "DBTable", "Tables to save in the DB")
       .value("CIRS", DBTable::CIRS, "Channel Impulse Response")
       .value("CFRS", DBTable::CFRS, "Channel Frequency Response")
       .value("RAYPATHS", DBTable::RAYPATHS, "Raypaths")
-      .value("TELEMETRY", DBTable::TELEMETRY, "Telemetry")
       .export_values();
 
   py::enum_<GeoTargets>(m, "GeoTargets",
@@ -74,6 +74,13 @@ PYBIND11_MODULE(_config, m) {
              "Lambertian diffusion (0)")
       .value("DIRECTIONAL", DiffusionModel::DIRECTIONAL,
              "Directional diffusion (1)")
+      .export_values();
+
+  py::enum_<TruncationScope>(m, "TruncationScope",
+                             "Path-truncation scope used when retaining paths")
+      .value("POOLED", TruncationScope::POOLED, "Pooled truncation (0)")
+      .value("COMMON_SET", TruncationScope::COMMON_SET,
+             "Common-set truncation (1)")
       .export_values();
 
   py::enum_<AntennaElement>(m, "AntennaElement", "Antenna element type")
@@ -304,27 +311,12 @@ PYBIND11_MODULE(_config, m) {
                ", antennas=" + std::to_string(p.numAntennas()) + ")>";
       });
 
-  py::class_<DU>(m, "DU", "Distributed Unit")
-      .def("id", &DU::id, "Get DU ID")
-      .def("frequency", &DU::frequency, "Get frequency in MHz")
-      .def("set_position", py::overload_cast<Position>(&DU::setPosition),
-           py::arg("position"), "Set DU position")
-      .def("set_frequency", &DU::setFrequency, py::arg("mhz"),
-           "Set the DU reference frequency in MHz. Does not modify the "
-           "frequencies of associated RUs.")
-      .def("set_fft_size", &DU::setFFTSize, py::arg("size"))
-      .def("set_max_channel_bandwidth", &DU::setMaxChannelBandwidth,
-           py::arg("bw"))
-      .def("set_num_antennas", &DU::setNumAntennas, py::arg("num"))
-      .def("__repr__", [](const DU &du) {
-        return "<DU(id=" + std::to_string(du.id()) +
-               ", freq=" + std::to_string(du.frequency()) + " MHz)>";
-      });
-
   py::class_<RU>(m, "RU", "Radio Unit")
       .def("id", &RU::id, "Get RU ID")
       .def("frequency", &RU::frequency, "Get frequency in MHz")
-      .def("du_id", &RU::duId, "Get associated DU ID")
+      .def("fft_size", &RU::fftSize, "Get FFT size")
+      .def("subcarrier_spacing", &RU::subcarrierSpacingKHz,
+           "Get subcarrier spacing in kHz")
       .def("panel_id", &RU::panelId,
            "Get the id of the panel assigned to this RU. For an RU "
            "retrieved via SimConfig.get_ru(id) this is always non-zero "
@@ -340,17 +332,17 @@ PYBIND11_MODULE(_config, m) {
       .def("set_mech_tilt", &RU::setMechTilt, py::arg("deg"),
            "Set mechanical tilt in degrees")
       .def("set_frequency", &RU::setFrequency, py::arg("mhz"),
-           "Set the RU carrier frequency in MHz. Does not modify the "
-           "associated DU's frequency.")
-      .def("set_du_manual_assign", &RU::setDUManualAssign,
-           py::arg("manual_assign"),
-           "Set whether the RU is manually assigned to its DU")
+           "Set the RU carrier frequency in MHz.")
+      .def("set_fft_size", &RU::setFFTSize, py::arg("size"),
+           "Set FFT size (must be positive)")
+      .def("set_subcarrier_spacing", &RU::setSubcarrierSpacing,
+           py::arg("scs_khz"),
+           "Set subcarrier spacing in kHz (must be positive)")
       .def("assign_panel", &RU::assignPanel, py::arg("panel"),
            "Assign a specific panel to this RU (overrides default)")
       .def("__repr__", [](const RU &ru) {
         return "<RU(id=" + std::to_string(ru.id()) +
-               ", freq=" + std::to_string(ru.frequency()) + " MHz" +
-               ", duId=" + std::to_string(ru.duId()) + ")>";
+               ", freq=" + std::to_string(ru.frequency()) + " MHz)>";
       });
 
   py::class_<UE>(m, "UE", "User Equipment")
@@ -361,7 +353,6 @@ PYBIND11_MODULE(_config, m) {
            py::arg("azimuth_offset") = 0.0,
            "Add waypoint with optional speed, pause, and azimuth")
       .def("clear_waypoints", &UE::clearWaypoints, "Clear all waypoints")
-      .def("set_bler_target", &UE::setBlerTarget, py::arg("target"))
       .def("set_manual", &UE::setManual, py::arg("manual"))
       .def("set_radiated_power", &UE::setRadiatedPower, py::arg("power_dbm"),
            "Set UE radiated power in dBm")
@@ -390,33 +381,23 @@ PYBIND11_MODULE(_config, m) {
   // Nodes - Factory API
   //=========================================================================
 
-  py::class_<Nodes>(m, "Nodes", "Factory for creating DU, RU, and UE objects")
-      .def_static("create_du", &Nodes::createDU, py::arg("du_id"),
-                  py::arg("frequency_mhz") = defaultCarrierFreqMHz,
-                  py::arg("scs_khz") = defaultSubcarrierSpacing,
-                  R"pbdoc(
-            Create a Distributed Unit (DU).
-
-            Args:
-                du_id: DU identifier (must be > 0).
-                frequency_mhz: Carrier frequency in MHz (default 3600).
-                scs_khz: Subcarrier spacing in kHz (default 30).
-
-            Returns:
-                DU: Created DU instance.
-          )pbdoc")
-      .def_static("create_ru", &Nodes::createRU, py::arg("ru_id"),
-                  py::arg("frequency_mhz") = defaultCarrierFreqMHz,
-                  py::arg("radiated_power_dbm") = defaultRadiatedPowerDbmRU,
-                  py::arg("du_id") = defaultDuId,
-                  R"pbdoc(
+  py::class_<Nodes>(m, "Nodes", "Factory for creating RU and UE objects")
+      .def_static(
+          "create_ru",
+          py::overload_cast<int, double, double, int, double>(&Nodes::createRU),
+          py::arg("ru_id"), py::arg("frequency_mhz") = defaultCarrierFreqMHz,
+          py::arg("radiated_power_dbm") = defaultRadiatedPowerDbmRU,
+          py::kw_only(), py::arg("fft_size") = defaultFftSize,
+          py::arg("scs_khz") = defaultSubcarrierSpacing,
+          R"pbdoc(
             Create a Radio Unit (RU).
 
             Args:
                 ru_id: RU identifier (must be > 0).
                 frequency_mhz: Carrier frequency in MHz (default 3600).
                 radiated_power_dbm: Radiated power in dBm (default 43).
-                du_id: Associated DU identifier (default 1).
+                fft_size: FFT size (default 4096).
+                scs_khz: Subcarrier spacing in kHz (default 30).
 
             Returns:
                 RU: Created RU instance.
@@ -453,7 +434,7 @@ PYBIND11_MODULE(_config, m) {
              Args:
                  scene_url: Scene URL — S3 key prefix (e.g. "test_data/maps/tokyo") or
                      local absolute path.
-                 mode: Simulation mode (EM or RAN, default EM).
+                 mode: Simulation mode (default EM).
                  asset_config_path: Path to assets.yml (required). Each entry
                      is a complete S3 key or local path.
 
@@ -518,14 +499,14 @@ PYBIND11_MODULE(_config, m) {
             **or** slots/realizations — not both.
 
             Args:
-                duration: Simulation duration in seconds (EM mode).
-                interval: Time step interval in seconds (EM mode).
-                slots_per_batch: Number of slots per batch (RAN / slot mode).
+                duration: Simulation duration in seconds (duration mode).
+                interval: Time step interval in seconds (duration mode).
+                slots_per_batch: Number of slots per batch (slot mode).
                 realizations_per_slot: Realizations per slot (1 or 14).
 
             Raises:
-                RuntimeError: If both groups are provided, or neither, or
-                    duration/interval is used in RAN mode.
+                RuntimeError: If both groups are provided or neither is
+                    provided.
           )pbdoc")
 
       .def("set_seed", &SimConfig::setSeed, py::arg("seed") = 0,
@@ -543,6 +524,15 @@ PYBIND11_MODULE(_config, m) {
       .def("add_tables_to_db", &SimConfig::addTableToDb, py::arg("table"),
            "Add a table to save in the DB")
 
+      .def("clear_opt_in_tables", &SimConfig::clearOptInTables,
+           R"pbdoc(
+            Clear the result-table persist allow-list.
+
+            Emitted YAML has opt_in_tables: []. The simulation does not
+            write CIRs, CFRs, or raypaths to ClickHouse until
+            add_tables_to_db() is called again.
+          )pbdoc")
+
       .def("add_table_option", &SimConfig::addTableOption,
            py::arg("table_name"), py::arg("option"),
            R"pbdoc(
@@ -555,6 +545,35 @@ PYBIND11_MODULE(_config, m) {
             Args:
                 table_name: Table name (e.g. "raypaths").
                 option: Option value (e.g. "full").
+          )pbdoc")
+
+      .def("set_db_worker_mode", &SimConfig::setDBWorkerMode, py::arg("mode"),
+           R"pbdoc(
+            Select where the simulation runs the result-table inserts.
+            Emitted as db.worker_mode in the YAML output.
+
+            "thread" (the simulation's default) runs the inserts on
+            worker threads of the simulation process, reading the results
+            without copying them. "process" runs them in forked worker
+            processes: slower, because the results are copied to each
+            worker, but a fault inside an insert does not stop the
+            simulation.
+
+            The key is written only after this call; a configuration that
+            never calls it emits the same YAML as before and the
+            simulation uses thread.
+
+            Args:
+                mode: "thread" or "process".
+
+            Raises:
+                ValueError: If mode is neither "thread" nor "process".
+          )pbdoc")
+
+      .def("get_db_worker_mode", &SimConfig::dbWorkerMode,
+           R"pbdoc(
+            Return the database worker mode: "thread", "process", or ""
+            when it was neither set nor read from a YAML file.
           )pbdoc")
 
       .def("set_s3_config", &SimConfig::setS3Config, py::arg("s3_config"),
@@ -590,7 +609,7 @@ PYBIND11_MODULE(_config, m) {
            py::arg("nodes") = std::vector<std::string>{"node1"},
            py::arg("use_ssl") = false,
            R"pbdoc(
-            Add one S3/MinIO config entry for parquet export.
+            Add one S3 config entry for parquet export.
 
             Args:
                 s3_config: S3Config object with connection credentials.
@@ -618,18 +637,51 @@ PYBIND11_MODULE(_config, m) {
       .def("set_ray_tracing_model", &SimConfig::setRayTracingModel,
            py::arg("diffuse_type") = DiffusionModel::LAMBERTIAN,
            py::arg("interactions") = 5,
-           py::arg("max_num_paths_per_ant_pair") = 500,
+           py::arg("max_num_paths_per_ant_pair") = 1000,
            py::arg("emitted_rays_in_thousands") = 500,
-           py::arg("fast_mode") = false,
+           py::arg("fast_mode") = defaultFastMode,
+           py::arg("max_num_transmissions") = defaultMaxNumTransmissions,
+           py::arg("rx_sphere_radius_m") = defaultRxSphereRadiusM,
            R"pbdoc(
             Set ray tracing parameters.
 
             Args:
                 diffuse_type: Diffusion model (LAMBERTIAN or DIRECTIONAL).
                 interactions: Number of ray interactions (default 5).
-                max_num_paths_per_ant_pair: Max paths per antenna pair (default 500).
+                max_num_paths_per_ant_pair: Max paths per antenna pair (default 1000).
                 emitted_rays_in_thousands: Emitted rays in thousands (default 500).
-                fast_mode: Enable EMsolver fast mode (default false).
+                fast_mode: EM solver fast mode (default true): the receiver
+                    centres are traced and the per-antenna-pair records are
+                    derived from those centre paths. False traces every
+                    antenna pair at every symbol.
+                max_num_transmissions: Max building-wall transmissions per path
+                    (default 10, range [0, 10]).
+                rx_sphere_radius_m: Receiver sphere radius in meters
+                    (default 2.0, range [0.1, 2.0]). Always emitted into
+                    generated YAML, so omitting this argument still overrides a
+                    different asset-authored radius with 2.0.
+          )pbdoc")
+
+      .def("set_em_solver_footprint", &SimConfig::setEMSolverFootprint,
+           py::arg("truncation_scope") = TruncationScope::COMMON_SET,
+           py::arg("vram_budget_bytes") = defaultVramBudgetBytes,
+           R"pbdoc(
+            Set EM solver footprint controls.
+
+            Args:
+                truncation_scope: Path-truncation scope (POOLED or COMMON_SET).
+                vram_budget_bytes: Device-memory budget in bytes; 0 selects
+                    automatic sizing. Must be non-negative.
+          )pbdoc")
+
+      .def("set_ray_tracing_diagnostics", &SimConfig::setRayTracingDiagnostics,
+           py::arg("write_truncation_receipts") = true,
+           R"pbdoc(
+            Set ray tracing diagnostic options.
+
+            Args:
+                write_truncation_receipts: Emit slow-mode truncation receipts
+                    as INFO logs (default true). No-op in fast mode.
           )pbdoc")
 
       .def("enable_wideband", &SimConfig::enableWideband,
@@ -647,13 +699,6 @@ PYBIND11_MODULE(_config, m) {
 
       .def("add_panel", &SimConfig::addPanel, py::arg("panel"),
            "Add an additional panel (auto-assigns ID if unset)")
-
-      //=====================================================================
-      // DU Management
-      //=====================================================================
-
-      .def("add_du", &SimConfig::addDU, py::arg("du"),
-           "Add DU to config (after configuration)")
 
       //=====================================================================
       // RU Management
@@ -682,10 +727,6 @@ PYBIND11_MODULE(_config, m) {
       .def("get_ru", &SimConfig::getRU, py::arg("ru_id"),
            py::return_value_policy::reference_internal,
            "Get mutable reference to an RU by ID")
-
-      .def("get_du", &SimConfig::getDU, py::arg("du_id"),
-           py::return_value_policy::reference_internal,
-           "Get mutable reference to a DU by ID")
 
       .def("get_panel", &SimConfig::getPanel, py::arg("panel_id"),
            py::return_value_policy::reference_internal,
@@ -720,9 +761,6 @@ PYBIND11_MODULE(_config, m) {
 
       .def("get_ue_ids", &SimConfig::getPrimIds<UE>,
            "Return the ids of all added UEs (unspecified order).")
-
-      .def("get_du_ids", &SimConfig::getPrimIds<DU>,
-           "Return the ids of all added DUs (unspecified order).")
 
       .def("get_panel_ids", &SimConfig::getPrimIds<Panel>,
            "Return the ids of all added Panels (unspecified order).")
@@ -811,7 +849,14 @@ PYBIND11_MODULE(_config, m) {
       .def("add_material_assignment", &SimConfig::addMaterialAssignment,
            py::arg("file"), py::arg("target"),
            R"pbdoc(
-            Add a material calibration assignment file.
+            Add a material assignment file.
+
+            The file is a JSON object {"<GlobalSurfaceHash>": "<material name>"}.
+            Standard material names of the default file are accepted, and the
+            file may be hand-written or exported by the viewer. Files are
+            applied in the order added; for a hash present in several files the
+            later file wins. A hash with no entry uses the first material of
+            the default file, and the run logs a WARNING with the count.
 
             Args:
                 file: Path to the assignment JSON file.
@@ -869,28 +914,22 @@ PYBIND11_MODULE(_config, m) {
                 folder_key: Output folder key under configured S3 bucket.
           )pbdoc")
 
-      .def("set_calibration_execution_mode",
-           &SimConfig::setCalibrationExecutionMode, py::arg("execution_mode"),
+      .def("set_calibration_codebook", &SimConfig::setCalibrationCodebook,
+           py::arg("path"),
            R"pbdoc(
-            Override the calibration execution mode.
+            Set a fixed RU codebook for calibration (emitted as cal.beams.codebook.path).
 
-            Typical calibration configs should leave this unset. If omitted,
-            the calibration pipeline derives the execution mode from the
-            target flags set by `set_calibration_targets()`.
-
-            Use this only when you need an explicit training bitmask or a
-            debug mode understood by the calibration pipeline.
+            One codebook for every RU. Its per-element complex weights are used
+            verbatim by the forward and nothing about the beams is learned, so
+            set_calibration_targets(rus_beams=False) is expected. When the
+            measurement files carry beam ids, calibration warns and turns
+            rus_beams off otherwise. When none of them does, the codebook is
+            ignored with a warning. RU angle training (rus) stays as
+            configured.
 
             Args:
-                execution_mode: String form of the execution-mode integer.
-                    For example, "0" means debug forward pass; positive values
-                    are calibration-group bitmasks.
+                path: Codebook CSV, a file on the sim server or an S3 key in the run bucket.
           )pbdoc")
-
-      .def("set_calibration_keep_local_output",
-           &SimConfig::setCalibrationKeepLocalOutput,
-           py::arg("keep_local_output"),
-           "Set whether calibration keeps local output files.")
 
       //=====================================================================
       // Building RF attributes
@@ -985,15 +1024,13 @@ PYBIND11_MODULE(_config, m) {
               } else {
                 cfg.setAttributes<Material>(primType, strIds, attrMap);
               }
-            } else if (primType == "DUs" || primType == "RUs" ||
-                       primType == "UEs" || primType == "Panels") {
+            } else if (primType == "RUs" || primType == "UEs" ||
+                       primType == "Panels") {
               std::vector<int> intIds;
               for (auto &id : ids) {
                 intIds.push_back(py::cast<int>(id));
               }
-              if (primType == "DUs") {
-                cfg.setAttributes<DU>(primType, intIds, attrMap);
-              } else if (primType == "RUs") {
+              if (primType == "RUs") {
                 cfg.setAttributes<RU>(primType, intIds, attrMap);
               } else if (primType == "UEs") {
                 cfg.setAttributes<UE>(primType, intIds, attrMap);
@@ -1010,10 +1047,10 @@ PYBIND11_MODULE(_config, m) {
 
             Args:
                 prim_type: Section name ("Materials", "VegetationMaterials",
-                           "BldgExterior", "BldgInterior", "DUs", "RUs",
+                           "BldgExterior", "BldgInterior", "RUs",
                            "UEs", "Panels").
                 ids: List of IDs (strings for Materials, VegetationMaterials,
-                     BldgExterior, and BldgInterior; ints for DUs/RUs/UEs/
+                     BldgExterior, and BldgInterior; ints for RUs/UEs/
                      Panels). Empty list = wildcard.
                 attributes: Dict of attribute key-value pairs to set.
           )pbdoc")
@@ -1028,9 +1065,10 @@ PYBIND11_MODULE(_config, m) {
             // Convert AttributeMap to Python dict recursively
             std::function<py::object(const AttributeValue &)> convertToPython;
 
-            convertToPython = [&](const AttributeValue &av) -> py::object {
+            convertToPython =
+                [&convertToPython](const AttributeValue &av) -> py::object {
               return std::visit(
-                  [&](auto &&val) -> py::object {
+                  [&convertToPython](const auto &val) -> py::object {
                     using T = std::decay_t<decltype(val)>;
 
                     if constexpr (std::is_same_v<T, std::monostate>) {

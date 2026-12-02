@@ -146,6 +146,7 @@ describe("localStorage utilities", () => {
         raysSparsity: 2,
         maxVisibleRayPaths: 20,
         maxDynamicRangeDB: 100,
+        rayDisplayPercent: 50,
       };
       saveScenarioRayVisualization(params);
       const loaded = loadScenarioRayVisualization();
@@ -164,6 +165,7 @@ describe("localStorage utilities", () => {
           raysSparsity: 0,
           maxVisibleRayPaths: -1,
           maxDynamicRangeDB: "not a number",
+          rayDisplayPercent: 101,
         }),
       );
       const loaded = loadScenarioRayVisualization();
@@ -175,6 +177,7 @@ describe("localStorage utilities", () => {
         raysSparsity: 5,
         maxVisibleRayPaths: 10,
         maxDynamicRangeDB: 150,
+        rayDisplayPercent: 10,
       });
       localStorage.setItem(
         "scenario_ray_visualization",

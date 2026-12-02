@@ -1,0 +1,22 @@
+{
+    "calibrated_tree_material_1": {
+        "A": {"value": 0.24, "displayName": "ITU-R P.833-10 A"},
+        "B": {"value": 0.1, "displayName": "ITU-R P.833-10 B"},
+        "C": {"value": 0.22, "displayName": "ITU-R P.833-10 C"},
+        "E": {"value": 0.12, "displayName": "ITU-R P.833-10 E"},
+        "G": {"value": 0.08, "displayName": "ITU-R P.833-10 G"},
+        "id": {"value": 0, "displayName": "ID"},
+        "k_xpol": {"value": 0.1, "displayName": "Scattering Cross-/Col-pol Power Ratio"},
+        "scattering_power_factor": {"value": 0.75, "displayName": "Scattering Power Factor"}
+    },
+    "calibrated_tree_material_2": {
+        "A": {"value": 0.26, "displayName": "ITU-R P.833-10 A"},
+        "B": {"value": 0.11, "displayName": "ITU-R P.833-10 B"},
+        "C": {"value": 0.24, "displayName": "ITU-R P.833-10 C"},
+        "E": {"value": 0.14, "displayName": "ITU-R P.833-10 E"},
+        "G": {"value": 0.09, "displayName": "ITU-R P.833-10 G"},
+        "id": {"value": 1, "displayName": "ID"},
+        "k_xpol": {"value": 0.11, "displayName": "Scattering Cross-/Col-pol Power Ratio"},
+        "scattering_power_factor": {"value": 0.77, "displayName": "Scattering Power Factor"}
+    }
+}

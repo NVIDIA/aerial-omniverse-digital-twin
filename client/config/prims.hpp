@@ -1,7 +1,9 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
-// AODT Config - Domain Objects (Prims): Scenario, Panel, DU, RU, UE, etc.
+// AODT Config - Domain Objects (Prims): Scenario, Panel, RU, UE, etc.
 
 #pragma once
 
@@ -49,17 +51,16 @@ public:
     AttributeMap attrs;
 
     // Simulation mode settings (field names match ScenarioPrim)
-    attrs["sim_is_full"] = AttributeValue{m_isFullSim};
     attrs["sim_simulation_mode"] = AttributeValue{m_simulationMode};
     attrs["sim_batches"] = AttributeValue{m_batches};
 
     // Timeline: duration/interval mode
-    if (m_duration) {
+    if (m_duration.has_value()) {
       attrs["sim_duration"] = AttributeValue{*m_duration};
       attrs["sim_interval"] = AttributeValue{*m_interval};
     }
     // Timeline: slots/symbols mode
-    if (m_slotsPerBatch) {
+    if (m_slotsPerBatch.has_value()) {
       attrs["sim_slots_per_batch"] = AttributeValue{*m_slotsPerBatch};
       attrs["sim_samples_per_slot"] = AttributeValue{*m_symbolsPerSlot};
     }
@@ -90,10 +91,10 @@ public:
     }
 
     // UE speed range
-    if (m_ueMinSpeed) {
+    if (m_ueMinSpeed.has_value()) {
       attrs["sim_ue_min_speed"] = AttributeValue{*m_ueMinSpeed};
     }
-    if (m_ueMaxSpeed) {
+    if (m_ueMaxSpeed.has_value()) {
       attrs["sim_ue_max_speed"] = AttributeValue{*m_ueMaxSpeed};
     }
 
@@ -112,6 +113,14 @@ public:
         AttributeValue{m_maxNumPathsPerAntPair};
     attrs["sim_em_rays"] = AttributeValue{m_emittedRaysInThousands};
     attrs["sim_em_fast_mode"] = AttributeValue{m_fastMode};
+    attrs["sim_em_max_num_transmissions"] =
+        AttributeValue{m_maxNumTransmissions};
+    attrs["sim_em_sphere_radius"] = AttributeValue{m_rxSphereRadiusM};
+    attrs["sim_em_truncation_scope"] =
+        AttributeValue{static_cast<int>(m_truncationScope)};
+    attrs["sim_em_write_truncation_receipts"] =
+        AttributeValue{m_writeTruncationReceipts};
+    attrs["sim_em_vram_budget_bytes"] = AttributeValue{m_vramBudgetBytes};
 
     return attrs;
   }
@@ -145,11 +154,6 @@ public:
             "import");
       }
     }
-    if (m_isFullSim && m_simulationMode != 1) {
-      throw std::runtime_error(
-          "Scenario sim_is_full=true requires sim_simulation_mode=1 in YAML "
-          "import");
-    }
   }
 
 private:
@@ -157,7 +161,6 @@ private:
   friend class Nodes;
 
   // Simulation mode settings
-  bool m_isFullSim{false};
   int m_simulationMode{0};
   int m_batches{1};
   std::optional<double> m_duration{defaultDuration};
@@ -194,7 +197,12 @@ private:
   int m_interactions{defaultInteractions};
   int m_maxNumPathsPerAntPair{defaultMaxNumPathsPerAntPair};
   int m_emittedRaysInThousands{defaultEmittedRaysInThousands};
-  bool m_fastMode{false};
+  bool m_fastMode{defaultFastMode};
+  int m_maxNumTransmissions{defaultMaxNumTransmissions};
+  double m_rxSphereRadiusM{defaultRxSphereRadiusM};
+  TruncationScope m_truncationScope{defaultTruncationScope};
+  bool m_writeTruncationReceipts{true};
+  std::int64_t m_vramBudgetBytes{defaultVramBudgetBytes};
 
   std::vector<UpdateGroup<int>> m_updates;
 };
@@ -540,74 +548,6 @@ private:
   bool m_isFileBased{false};
 };
 
-class DU {
-public:
-  explicit DU(int duId, double frequencyMHz = defaultCarrierFreqMHz,
-              double subcarrierSpacingMHz = defaultSubcarrierSpacing)
-      : m_frequencyMHz(frequencyMHz), m_duId(duId),
-        m_subcarrierSpacing(subcarrierSpacingMHz) {
-    if (frequencyMHz <= 0)
-      throw std::invalid_argument("DU frequency must be positive");
-    if (duId <= 0)
-      throw std::invalid_argument("DU ID must be positive");
-    if (subcarrierSpacingMHz <= 0)
-      throw std::invalid_argument("DU subcarrier spacing must be positive");
-  }
-
-  void setPosition(Position position) { m_position = position; }
-
-  using id_type = int;
-
-  void setFFTSize(int size) { m_fftSize = size; }
-  void setMaxChannelBandwidth(double bw) { m_maxChannelBandwidth = bw; }
-  void setNumAntennas(int numAntennas) { m_numAntennas = numAntennas; }
-
-  /**
-   * @brief Update the DU reference frequency in MHz.
-   *
-   * Affects only this DU's emitted aerial_du_reference_freq.
-   * Frequencies of associated RUs are independent and must be updated
-   * separately with RU::setFrequency if the deployment expects them
-   * to track.
-   *
-   * @throws std::invalid_argument if @p mhz <= 0.
-   */
-  void setFrequency(double mhz) {
-    if (mhz <= 0) {
-      throw std::invalid_argument("DU frequency must be positive");
-    }
-    m_frequencyMHz = mhz;
-  }
-
-  [[nodiscard]] int id() const { return m_duId; }
-  [[nodiscard]] double frequency() const { return m_frequencyMHz; }
-  [[nodiscard]] std::optional<Position> position() const { return m_position; }
-
-  [[nodiscard]] AttributeMap toAttributeMap() const {
-    AttributeMap attrs;
-    // Field names match DUPrim
-    attrs["aerial_du_reference_freq"] = AttributeValue{m_frequencyMHz};
-    attrs["aerial_du_num_antennas"] =
-        AttributeValue{std::int32_t{m_numAntennas}};
-    attrs["aerial_du_fft_size"] = AttributeValue{std::int32_t{m_fftSize}};
-    attrs["aerial_du_subcarrier_spacing"] = AttributeValue{m_subcarrierSpacing};
-    attrs["aerial_du_max_channel_bandwidth"] =
-        AttributeValue{m_maxChannelBandwidth};
-    return attrs;
-  }
-
-private:
-  friend class SimConfig;
-  friend class Nodes;
-  int m_duId;
-  double m_frequencyMHz{defaultCarrierFreqMHz};
-  int m_numAntennas{defaultNumAntennasDU};
-  std::optional<Position> m_position;
-  int m_fftSize{defaultFftSize};
-  double m_subcarrierSpacing{defaultSubcarrierSpacing};
-  double m_maxChannelBandwidth{defaultMaxChannelBandwidth};
-};
-
 class RU {
 public:
   explicit RU(int ruId) : m_ruId(ruId) {}
@@ -621,8 +561,7 @@ public:
   /**
    * @brief Update the RU carrier frequency in MHz.
    *
-   * Affects only this RU's emitted aerial_gnb_carrier_freq. The
-   * associated DU's frequency is independent and not modified.
+   * Affects only this RU's emitted aerial_gnb_carrier_freq.
    *
    * @throws std::invalid_argument if @p mhz <= 0.
    */
@@ -633,7 +572,29 @@ public:
     m_frequencyMHz = mhz;
   }
 
-  void setDUManualAssign(bool manualAssign) { m_duManualAssign = manualAssign; }
+  /**
+   * @brief Update the RU FFT size.
+   *
+   * @throws std::invalid_argument if @p size <= 0.
+   */
+  void setFFTSize(int size) {
+    if (size <= 0) {
+      throw std::invalid_argument("RU FFT size must be positive");
+    }
+    m_fftSize = size;
+  }
+
+  /**
+   * @brief Update the RU subcarrier spacing in kHz.
+   *
+   * @throws std::invalid_argument if @p scsKHz <= 0.
+   */
+  void setSubcarrierSpacing(double scsKHz) {
+    if (scsKHz <= 0) {
+      throw std::invalid_argument("RU subcarrier spacing must be positive");
+    }
+    m_subcarrierSpacingKHz = scsKHz;
+  }
 
   void assignPanel(const Panel &panel) {
     if (panel.id() == 0) {
@@ -657,7 +618,10 @@ public:
 
   [[nodiscard]] int id() const { return m_ruId; }
   [[nodiscard]] double frequency() const { return m_frequencyMHz; }
-  [[nodiscard]] int duId() const { return m_duId; }
+  [[nodiscard]] int fftSize() const { return m_fftSize; }
+  [[nodiscard]] double subcarrierSpacingKHz() const {
+    return m_subcarrierSpacingKHz;
+  }
   [[nodiscard]] std::optional<Position> position() const { return m_position; }
 
   [[nodiscard]] AttributeMap toAttributeMap() const {
@@ -666,14 +630,15 @@ public:
     attrs["aerial_gnb_carrier_freq"] = AttributeValue{m_frequencyMHz};
     attrs["aerial_gnb_panel_type"] = AttributeValue{m_panelId};
     attrs["aerial_gnb_radiated_power"] = AttributeValue{m_radiatedPowerDbm};
-    attrs["aerial_gnb_du_id"] = AttributeValue{std::int32_t{m_duId}};
-    attrs["aerial_gnb_du_manual_assign"] = AttributeValue{m_duManualAssign};
+    attrs["aerial_gnb_fft_size"] = AttributeValue{std::int32_t{m_fftSize}};
+    attrs["aerial_gnb_subcarrier_spacing"] =
+        AttributeValue{m_subcarrierSpacingKHz};
 
-    if (m_height)
+    if (m_height.has_value())
       attrs["aerial_gnb_height"] = AttributeValue{*m_height};
-    if (m_mechAzimuth)
+    if (m_mechAzimuth.has_value())
       attrs["aerial_gnb_mech_azimuth"] = AttributeValue{*m_mechAzimuth};
-    if (m_mechTilt)
+    if (m_mechTilt.has_value())
       attrs["aerial_gnb_mech_tilt"] = AttributeValue{*m_mechTilt};
 
     return attrs;
@@ -687,12 +652,12 @@ private:
   int m_panelId{0}; // 0 = unset; SimConfig resolves via Scenario default
   double m_frequencyMHz{defaultCarrierFreqMHz};
   double m_radiatedPowerDbm{defaultRadiatedPowerDbmRU};
-  int m_duId{defaultDuId};
+  int m_fftSize{defaultFftSize};
+  double m_subcarrierSpacingKHz{defaultSubcarrierSpacing};
   std::optional<Position> m_position;
   std::optional<double> m_height{defaultRUHeight};
   std::optional<double> m_mechAzimuth{defaultRUMechAzimuth};
   std::optional<double> m_mechTilt{defaultRUMechTilt};
-  bool m_duManualAssign{defaultRUDUManualAssign};
 };
 
 struct GPXSource {
@@ -735,12 +700,6 @@ public:
     wp.pauseDuration = pauseDuration;
     wp.azimuthOffset = azimuthOffset;
     m_waypoints.push_back(wp);
-  }
-
-  void setBlerTarget(double target) {
-    if (target < 0.0 || target > 1.0)
-      throw std::invalid_argument("BLER target must be in [0, 1]");
-    m_blerTarget = target;
   }
 
   void setManual(bool manual) { m_isManual = manual; }
@@ -795,10 +754,6 @@ public:
     attrs["aerial_ue_radiated_power"] = AttributeValue{m_radiatedPowerDbm};
     attrs["aerial_ue_manual"] = AttributeValue{m_isManual};
 
-    if (m_blerTarget) {
-      attrs["aerial_ue_bler_target"] = AttributeValue{*m_blerTarget};
-    }
-
     attrs["aerial_ue_initial_mech_azimuth"] =
         AttributeValue{m_initialMechAzimuth};
     attrs["aerial_ue_mech_tilt"] = AttributeValue{m_mechTilt};
@@ -816,7 +771,6 @@ private:
   bool m_isManual{defaultUeIsManual};
   std::vector<Waypoint> m_waypoints;
   int m_wpDim{0}; // 0 = no waypoints yet; 2 or 3 once first waypoint added
-  std::optional<double> m_blerTarget{defaultBlerTarget};
   std::optional<GPXSource> m_gpxSource;
   double m_initialMechAzimuth{defaultUEInitialMechAzimuth};
   double m_mechTilt{defaultUEMechTilt};
@@ -875,10 +829,10 @@ public:
 //=============================================================================
 
 /**
- * @brief Stateless factory for creating DU, RU, and UE prims.
+ * @brief Stateless factory for creating RU and UE prims.
  *
  * This helper class provides simple, configuration-independent factory
- * functions for constructing DU, RU, and UE instances. It is intended for
+ * functions for constructing RU and UE instances. It is intended for
  * high-level APIs (including Python bindings) where object creation is
  * separated from configuration management.
  */
@@ -887,32 +841,26 @@ public:
   Nodes() = delete;
 
   /**
-   * @brief Create a Distributed Unit (DU) with the given ID and frequency.
-   *
-   * The returned DU is independent of any SimConfig instance. Validation
-   * that depends on panels or other topology is performed when the DU is
-   * added via SimConfig::addDU.
-   */
-  static DU createDU(int duId, double frequencyMHz = defaultCarrierFreqMHz,
-                     double subcarrierSpacingMHz = defaultSubcarrierSpacing) {
-    return DU(duId, frequencyMHz, subcarrierSpacingMHz);
-  }
-
-  /**
    * @brief Create a Radio Unit (RU) with the given parameters.
    *
    * The returned RU carries the requested carrier frequency, radiated power,
-   * and DU association. Validation against panels and DUs is performed when
-   * the RU is added via SimConfig::addRU.
+   * FFT size, and subcarrier spacing. Validation against panels is performed
+   * when the RU is added via SimConfig::addRU.
    */
-  static RU createRU(int ruId, double frequencyMHz = defaultCarrierFreqMHz,
-                     double radiatedPowerDbm = defaultRadiatedPowerDbmRU,
-                     int duId = defaultDuId) {
+  static RU createRU(int ruId, double frequencyMHz, double radiatedPowerDbm,
+                     int fftSize, double scsKHz) {
     RU ru(ruId);
     ru.m_frequencyMHz = frequencyMHz;
     ru.m_radiatedPowerDbm = radiatedPowerDbm;
-    ru.m_duId = duId;
+    ru.setFFTSize(fftSize);
+    ru.setSubcarrierSpacing(scsKHz);
     return ru;
+  }
+
+  static RU createRU(int ruId, double frequencyMHz = defaultCarrierFreqMHz,
+                     double radiatedPowerDbm = defaultRadiatedPowerDbmRU) {
+    return createRU(ruId, frequencyMHz, radiatedPowerDbm, defaultFftSize,
+                    defaultSubcarrierSpacing);
   }
 
   /**

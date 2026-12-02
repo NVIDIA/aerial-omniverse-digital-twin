@@ -4,8 +4,8 @@
  */
 
 /**
- * AWS Signature Version 4 for S3-compatible APIs (MinIO, etc.).
- * Used by the MinIO proxy so private buckets work without public read policies.
+ * AWS Signature Version 4 for S3-compatible APIs.
+ * Used by the S3 proxy so private buckets work without public read policies.
  */
 import { createHash, createHmac } from "node:crypto";
 
@@ -51,12 +51,17 @@ export function awsCanonicalUri(pathname: string): string {
   return "/" + segments.map((s) => encodeURIComponent(s)).join("/");
 }
 
+/** Code-unit order, as SigV4 requires (not locale-aware). */
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Canonical query string: sort by parameter name, then value (S3 SigV4). */
 export function awsCanonicalQueryString(searchParams: URLSearchParams): string {
-  const keys = [...new Set([...searchParams.keys()])].sort();
+  const keys = [...new Set([...searchParams.keys()])].sort(compareCodeUnits);
   const parts: string[] = [];
   for (const key of keys) {
-    const values = searchParams.getAll(key).sort();
+    const values = searchParams.getAll(key).sort(compareCodeUnits);
     for (const value of values) {
       parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
     }
@@ -69,7 +74,7 @@ export type SignS3RequestOptions = {
   url: URL;
   accessKey: string;
   secretKey: string;
-  /** S3 region for SigV4 (MinIO accepts us-east-1 by default). */
+  /** S3 region for SigV4 (S3-compatible stores accept us-east-1 by default). */
   region: string;
 };
 

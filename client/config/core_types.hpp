@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 // AODT Config - Core Types (enums, constants, value layer, position)
 
@@ -26,18 +28,16 @@ namespace aodt::config {
  * @brief Simulation mode
  */
 enum class SimMode {
-  EM, ///< EM mode
-  RAN ///< RAN mode (must be slots/symbols based)
+  EM ///< EM mode
 };
 
 /**
  * @brief Tables to save in the DB
  */
 enum class DBTable {
-  CIRS,     ///< Channel Impulse Response
-  CFRS,     ///< Channel Frequency Response
-  RAYPATHS, ///< Raypaths
-  TELEMETRY ///< Telemetry
+  CIRS,    ///< Channel Impulse Response
+  CFRS,    ///< Channel Frequency Response
+  RAYPATHS ///< Raypaths
 };
 
 inline std::string DBTableToString(DBTable table) {
@@ -48,8 +48,6 @@ inline std::string DBTableToString(DBTable table) {
     return "cfrs";
   case DBTable::RAYPATHS:
     return "raypaths";
-  case DBTable::TELEMETRY:
-    return "telemetry";
   default:
     throw std::invalid_argument("Unknown table to save in the DB");
   }
@@ -69,6 +67,14 @@ enum class GeoTargets {
 enum class DiffusionModel {
   LAMBERTIAN = 0, ///< Lambertian diffusion
   DIRECTIONAL = 1 ///< Directional diffusion
+};
+
+/**
+ * @brief Path-truncation scope used when retaining CIR paths
+ */
+enum class TruncationScope {
+  POOLED = 0,    ///< Pooled truncation across element pairs
+  COMMON_SET = 1 ///< Common path set across element pairs
 };
 
 //=============================================================================
@@ -94,8 +100,14 @@ inline constexpr int defaultNumProceduralUEs = 0;
 inline constexpr double defaultPercIndoorProceduralUEs = 0.0;
 inline constexpr DiffusionModel defaultDiffuseType = DiffusionModel::LAMBERTIAN;
 inline constexpr int defaultInteractions = 5;
-inline constexpr int defaultMaxNumPathsPerAntPair = 500;
+inline constexpr int defaultMaxNumPathsPerAntPair = 1000;
 inline constexpr int defaultEmittedRaysInThousands = 500;
+inline constexpr bool defaultFastMode = true;
+inline constexpr int defaultMaxNumTransmissions = 10;
+inline constexpr double defaultRxSphereRadiusM = 2.0;
+inline constexpr TruncationScope defaultTruncationScope =
+    TruncationScope::COMMON_SET;
+inline constexpr std::int64_t defaultVramBudgetBytes = std::int64_t{0};
 
 // Panel Defaults
 inline constexpr double defaultVerticalSpacingWavelengths = 0.5;
@@ -106,28 +118,22 @@ inline constexpr bool defaultDualPolarized = true;
 inline constexpr double defaultRollFirstPolElement = 0.0;
 inline constexpr double defaultRollSecondPolElement = 90.0;
 
-// DU Defaults
-inline constexpr int defaultNumAntennasDU = 4;
+// RU Waveform Defaults
 inline constexpr int defaultFftSize = 4096;
 inline constexpr double defaultSubcarrierSpacing = 30.0;
-inline constexpr double defaultMaxChannelBandwidth = 100.0;
 
 // RU Defaults
-inline constexpr int defaultDuId = 1;
 inline constexpr double defaultRUHeight = 2.5;
 inline constexpr double defaultRUMechAzimuth = 0.0;
 inline constexpr double defaultRUMechTilt = 0.0;
-inline constexpr bool defaultRUDUManualAssign = true;
 
 // UE Defaults
 inline constexpr int maxUEId = 10000;
 inline constexpr bool defaultUeIsManual = true;
-inline constexpr double defaultBlerTarget = 0.1;
 inline constexpr double defaultUEInitialMechAzimuth = 0.0;
 inline constexpr double defaultUEMechTilt = 0.0;
 
 // SimConfig Defaults
-inline constexpr const char *defaultChannelModelStr = "cirs";
 inline constexpr const char *defaultDbAuthor = "aerial";
 inline constexpr bool defaultSaveToDB = true;
 inline constexpr int initialPanelId = 3;

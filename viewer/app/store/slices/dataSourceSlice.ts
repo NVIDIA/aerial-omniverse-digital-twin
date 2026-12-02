@@ -5,10 +5,10 @@
 
 /**
  * Data Source Slice
- * The viewer uses MinIO / Iceberg for data (S3-compatible storage and catalog).
+ * The viewer uses S3 / Iceberg for data (S3-compatible storage and catalog).
  */
 
-export type DataSourceType = "minio";
+export type DataSourceType = "s3";
 
 const STORAGE_KEY_DATA_SOURCE = "data_source_type";
 
@@ -18,33 +18,14 @@ export interface DataSourceSlice {
 }
 
 /**
- * Get initial data source type from localStorage or default to MinIO.
- */
-const getInitialDataSourceType = (): DataSourceType => {
-  if (typeof window === "undefined") {
-    return "minio";
-  }
-
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY_DATA_SOURCE);
-    if (saved === "minio") {
-      return "minio";
-    }
-  } catch (error) {
-    console.error("[DataSource Slice] Failed to load data source type:", error);
-  }
-
-  return "minio";
-};
-
-/**
  * Create data source slice
  */
 export const createDataSourceSlice = (
   set: any,
   _get: any,
 ): DataSourceSlice => ({
-  dataSourceType: getInitialDataSourceType(),
+  // S3 is the only data source type, so the saved value is not consulted.
+  dataSourceType: "s3",
 
   setDataSourceType: (type: DataSourceType) => {
     set({ dataSourceType: type });

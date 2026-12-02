@@ -7,11 +7,11 @@
  * Database Services Barrel Export
  */
 
-export type { QueryResult } from "./minioClient";
+export type { QueryResult } from "./s3Client";
 export {
-  minioClient,
+  s3Client,
   normalizeIcebergNamespace,
   parseIcebergQualifiedName,
   resolveAvailableNamespaceSelection,
   resolveCatalogTableRef,
-} from "./minioClient";
+} from "./s3Client";

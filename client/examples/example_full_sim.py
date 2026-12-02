@@ -17,12 +17,16 @@ import sys
 import argparse
 from pathlib import Path
 
+import yaml
+
 # Import the C++ client bindings
 try:
-    import dt_client
+    import aodt_client
 except ImportError:
-    print("Error: dt_client module not found. Make sure the Python bindings are built and installed.")
-    print("Build with: cd build && make && make install")
+    print("Error: aodt_client module not found. Make sure the Python bindings are built and installed.")
+    print("Install with: pip install aodt_client")
+    print("Or, from client/, build and install: cmake --build build && sudo cmake --install build")
+    print("Or, from client/, build and skip the install: cmake --build build && export PYTHONPATH=build/:build/config/")
     sys.exit(1)
 
 from example_client_yaml_config import gen_example_yaml_string, S3Args, IcebergArgs
@@ -35,6 +39,51 @@ def load_yaml_file(yaml_path: str) -> str:
     return yaml_content
 
 
+def apply_endpoint_overrides(
+    yaml_content: str, s3_endpoint: str | None, iceberg_uri: str | None
+) -> str:
+    """Set the S3 endpoint and Iceberg catalog URI of a scenario YAML.
+
+    Args:
+        yaml_content: Scenario YAML text.
+        s3_endpoint: S3 endpoint URL written to ``db.s3_config.endpoint_url`` and
+            to every ``db.parquet_export.s3_configs[].endpoint_url``, or None to
+            leave them unchanged.
+        iceberg_uri: Iceberg catalog URI written to
+            ``db.parquet_export.iceberg.catalog_uri``, or None to leave it
+            unchanged.
+
+    Returns:
+        The YAML text with the overrides applied, or ``yaml_content`` itself
+        when both overrides are None.
+
+    Raises:
+        ValueError: If an override is requested but the YAML has no field to
+            set, so the value would otherwise be ignored.
+    """
+    if s3_endpoint is None and iceberg_uri is None:
+        return yaml_content
+    config = yaml.safe_load(yaml_content)
+    db = config.get("db") if isinstance(config, dict) else None
+    export = db.get("parquet_export") if isinstance(db, dict) else None
+    if s3_endpoint is not None:
+        targets = []
+        if isinstance(db, dict) and isinstance(db.get("s3_config"), dict):
+            targets.append(db["s3_config"])
+        if isinstance(export, dict):
+            targets += [entry for entry in export.get("s3_configs") or [] if isinstance(entry, dict)]
+        if not targets:
+            raise ValueError("--s3_endpoint was given but the YAML has no S3 configuration to set")
+        for target in targets:
+            target["endpoint_url"] = s3_endpoint
+    if iceberg_uri is not None:
+        iceberg = export.get("iceberg") if isinstance(export, dict) else None
+        if not isinstance(iceberg, dict):
+            raise ValueError("--iceberg_uri was given but the YAML has no Iceberg configuration to set")
+        iceberg["catalog_uri"] = iceberg_uri
+    return yaml.safe_dump(config, sort_keys=False)
+
+
 def main(args: argparse.Namespace) -> int:
     server_address = args.server_address
     import_option = args.import_option
@@ -42,7 +91,7 @@ def main(args: argparse.Namespace) -> int:
     print(f"Connecting to Digital Twin server at {server_address}")
     
     # Create client
-    client = dt_client.DigitalTwinClient(server_address)
+    client = aodt_client.DigitalTwinClient(server_address)
     
     # Start streaming server logs to a local file (non-blocking)
     client.start_server_log_streaming("dt_server.log", "INFO")
@@ -63,6 +112,17 @@ def main(args: argparse.Namespace) -> int:
             return 1
         yaml_content = load_yaml_file(yaml_file)
         print(f"Loaded YAML file: {yaml_file} ({len(yaml_content)} bytes)")
+        s3_override = getattr(args, "s3_endpoint_override", None)
+        iceberg_override = getattr(args, "iceberg_uri_override", None)
+        try:
+            yaml_content = apply_endpoint_overrides(yaml_content, s3_override, iceberg_override)
+        except ValueError as e:
+            print(f"Error: {e}")
+            return 1
+        if s3_override is not None:
+            print(f"Overriding S3 endpoint: {s3_override}")
+        if iceberg_override is not None:
+            print(f"Overriding Iceberg catalog URI: {iceberg_override}")
     elif import_option == "string":
         yaml_content, ret = gen_example_yaml_string(
             scene=args.scene,
@@ -74,11 +134,13 @@ def main(args: argparse.Namespace) -> int:
                 s3_provider=args.s3_provider,
                 s3_access_key=args.s3_access_key,
                 s3_secret_key=args.s3_secret_key,
+                s3_region=args.s3_region,
             ),
             iceberg=IcebergArgs(
                 iceberg_catalog_type=args.iceberg_catalog_type,
                 iceberg_uri=args.iceberg_uri,
             ),
+            persist_result_tables=True,
         )
         if ret != 0:
             print(f"Error: Failed to generate YAML string: {yaml_content}")
@@ -202,26 +264,34 @@ Examples:
         help="YAML file path (used when --import_option file)"
     )
 
-    parser.add_argument("--s3_endpoint", type=str, default="", help="S3 endpoint URL. Required for MinIO; leave empty for AWS.")
+    parser.add_argument("--s3_endpoint", type=str, default="", help="S3 endpoint URL. Required for s3compatible; leave empty for AWS. With --import_option file, when given, it replaces the S3 endpoint in the YAML.")
     parser.add_argument("--s3_bucket", type=str, default="aerial-data", help="S3 bucket name")
-    parser.add_argument("--s3_provider", type=str, default=None, choices=["minio", "aws"], help="S3 provider. Defaults to 'minio' if --s3_endpoint is set, otherwise 'aws'.")
-    parser.add_argument("--s3_access_key", type=str, default="", help="S3 access key (MinIO only)")
-    parser.add_argument("--s3_secret_key", type=str, default="", help="S3 secret key (MinIO only)")
-    parser.add_argument("--iceberg_uri", type=str, default="http://nessie:19120/iceberg", help="Iceberg catalog URI. Needs to be running and reachable.")
+    parser.add_argument("--s3_provider", type=str, default=None, choices=["s3compatible", "aws"], help="S3 provider. Defaults to 's3compatible' if --s3_endpoint is set, otherwise 'aws'.")
+    parser.add_argument("--s3_access_key", type=str, default="", help="S3 access key (s3compatible only)")
+    parser.add_argument("--s3_secret_key", type=str, default="", help="S3 secret key (s3compatible only)")
+    parser.add_argument("--s3_region", type=str, default="us-east-1", help="AWS region for S3 and, with --iceberg_catalog_type glue, the Glue Data Catalog region the database is created in")
+    default_iceberg_uri = "http://nessie:19120/iceberg"
+    parser.add_argument("--iceberg_uri", type=str, default=None, help=f"Iceberg catalog URI (default {default_iceberg_uri}). Needs to be running and reachable. With --import_option file, when given, it replaces the catalog URI in the YAML.")
     parser.add_argument("--iceberg_catalog_type", type=str, default="rest", choices=["sql", "rest", "glue"], help="Iceberg catalog type")
 
     args = parser.parse_args()
 
-    if args.s3_provider is None:
-        args.s3_provider = "minio" if args.s3_endpoint else "aws"
+    # Values given on the command line, before defaults are filled in below.
+    args.s3_endpoint_override = args.s3_endpoint or None
+    args.iceberg_uri_override = args.iceberg_uri
+    if args.iceberg_uri is None:
+        args.iceberg_uri = default_iceberg_uri
 
-    if args.s3_provider == "minio":
+    if args.s3_provider is None:
+        args.s3_provider = "s3compatible" if args.s3_endpoint else "aws"
+
+    if args.s3_provider == "s3compatible":
         if not args.s3_endpoint:
-            args.s3_endpoint = "http://minio:9000"
+            args.s3_endpoint = "http://local-s3:9000"
         if not args.s3_access_key:
-            args.s3_access_key = "minioadmin"
+            args.s3_access_key = "aodtadmin"
         if not args.s3_secret_key:
-            args.s3_secret_key = "minioadmin"
+            args.s3_secret_key = "aodtadmin"
 
     sys.exit(main(args))
 

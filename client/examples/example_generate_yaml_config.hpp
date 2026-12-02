@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #pragma once
 #include "aodt_config.hpp"
@@ -10,9 +12,7 @@ using aodt::config::AntennaElement;
 using aodt::config::DBTable;
 using aodt::config::defaultRadiatedPowerDbmRU;
 using aodt::config::defaultRadiatedPowerDbmUE;
-using aodt::config::defaultSubcarrierSpacing;
 using aodt::config::DiffusionModel;
-using aodt::config::DU;
 using aodt::config::Nodes;
 using aodt::config::Panel;
 using aodt::config::Position;
@@ -31,13 +31,17 @@ using aodt::config::UE;
  * @param sim_id The simulation ID (used as DB name and identifier).
  * @param output_file The path to save the generated YAML file.
  * @param yaml_string The output string containing the generated YAML.
+ * @param persist_result_tables If true, opt in CIR/CFR/raypath ClickHouse
+ *        writes. If false (default), emit opt_in_tables: [] for GPU-only
+ *        sessions.
  * @throws std::runtime_error on failure to generate config
  */
 void genExampleYamlString(const std::string &scene_url,
                           const std::string &asset_config,
                           const std::string &sim_id,
                           const std::string &output_file,
-                          std::string &yaml_string) {
+                          std::string &yaml_string,
+                          bool persist_result_tables = false) {
   SimConfig config(scene_url, SimMode::EM, asset_config);
   config.setSimulationID(sim_id);
   config.setDB("localhost", 9000, "aerial");
@@ -47,11 +51,12 @@ void genExampleYamlString(const std::string &scene_url,
   config.setTimeline(std::nullopt, std::nullopt, 3, 1);
   config.setSeed(0); // Seeding enabled. If random deployment is desired, do not
   // call this function.
-  // 2.1. Optional for advanced users
-  // Tables to save in the DB. By default, only CIRS is saved.
-  config.addTableToDb(DBTable::CIRS);
-  config.addTableToDb(DBTable::CFRS);
-  config.addTableToDb(DBTable::RAYPATHS);
+  // Result tables are off by default (GPU-only). Enable for full-sim / export.
+  if (persist_result_tables) {
+    config.addTableToDb(DBTable::CIRS);
+    config.addTableToDb(DBTable::CFRS);
+    config.addTableToDb(DBTable::RAYPATHS);
+  }
   // Enable wideband simulation, by default it is disabled.
   config.enableWideband();
   // Enable urban mobility simulation, by default it is disabled.
@@ -79,22 +84,17 @@ void genExampleYamlString(const std::string &scene_url,
   config.setDefaultPanelRU(ruPanel);
   config.setDefaultPanelUE(uePanel);
 
-  // 6. Create DU, set position, then add
-  DU du = Nodes::createDU(1, 3600.0, defaultSubcarrierSpacing); // duId, freq
-  du.setPosition(Position::cartesian(0.0, 0.0, 100.0));         // DU position
-  config.addDU(du); // Add after position configured
-
   // 7. Create RU, configure, then add
-  RU ru =
-      Nodes::createRU(1, 3600.0, defaultRadiatedPowerDbmRU, du.id()); // ruId...
+  RU ru = Nodes::createRU(1, 3600.0, defaultRadiatedPowerDbmRU, 4096,
+                          30); // fft/scs defaults 4096/30
   ru.setPosition(Position::georef(35.66356389841298, 139.74686323425487));
   ru.setHeight(2.5);
   ru.setMechAzimuth(0.0);
   ru.setMechTilt(0.0);
   config.addRU(ru); // Add after configuration
 
-  RU ru2 = Nodes::createRU(2, 3600.0, defaultRadiatedPowerDbmRU, du.id());
-  ru2.setPosition(Position::cartesian(150.2060449, 99.5086621, 0));
+  RU ru2 = Nodes::createRU(2, 3600.0, defaultRadiatedPowerDbmRU);
+  ru2.setPosition(Position::cartesian(1.502060449, 0.995086621, 0));
   config.addRU(ru2); // Add after configuration
 
   // 8. Create UE, add waypoints, then add to config
@@ -105,7 +105,7 @@ void genExampleYamlString(const std::string &scene_url,
   config.addUE(ue); // Add after waypoints configured
 
   UE ue2 = Nodes::createUE(2, defaultRadiatedPowerDbmUE);
-  ue2.addWaypoint(Position::cartesian(150.2060449, 99.5086621, 0));
+  ue2.addWaypoint(Position::cartesian(1.502060449, 0.995086621, 0));
   config.addUE(ue2); // Add after waypoints configured
 
   // 9. Configure spawn zone for procedural UEs (CCW polygon)

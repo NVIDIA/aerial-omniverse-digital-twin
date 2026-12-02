@@ -19,7 +19,6 @@ vi.mock("./LocationSearch", () => ({
 // Mock ymlConfigLoader to avoid pulling in Cesium and all managers
 vi.mock("~/managers/ymlConfigLoader", () => {
   const applyYmlConfig = vi.fn((_content?: string) => ({
-    distributedUnits: 0,
     panels: 0,
     radioUnits: 0,
     userEquipments: 0,
@@ -326,7 +325,9 @@ describe("TopHeader - YML Button", () => {
 
     it("should render the NVIDIA branding", () => {
       render(<TopHeader />);
-      expect(screen.getByText("Aerial Digital Twin")).toBeInTheDocument();
+      expect(
+        screen.getByText("Aerial Omniverse Digital Twin"),
+      ).toBeInTheDocument();
     });
 
     it("should render the location search", () => {

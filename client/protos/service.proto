@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 syntax = "proto3";
 
@@ -367,6 +369,17 @@ message CIRResultsAllocRequest {
   repeated IntList ru_indices_per_ts = 1;             // RU indices for each time step [num_time_steps][num_rus]
   repeated IntListList ue_indices_per_ts = 2;         // UE indices per RU for each time step [num_time_steps][num_rus][num_ues]
   bool is_full_antenna_pair = 3;                      // true for full antenna pair, false for single
+  bool write_cir_angles = 4;                          // allocate AOD/AOA buffers with this CIR batch
+  // Where the result buffers may live when the reservation does not fit the
+  // device next to the working set. false (the default) keeps them
+  // device-resident and the call is refused when they do not fit; true lets
+  // the server place them in host-resident memory instead, so the call
+  // completes, and they are slower to write and slower to read. Honoured
+  // only by the remote transport with the gRPC sender: the local
+  // memory-handle transport can share device memory only, and the UCX
+  // sender declares what it sends as plain device memory. Ignored elsewhere,
+  // and the reply says so.
+  bool allow_host_resident_results = 5;
   // num_time_steps is inferred from length of ru_indices_per_ts
 }
 
@@ -413,6 +426,7 @@ message CIRResultsAllocReply {
   bool is_full_antenna_pair = 16;                     // Full antenna pair flag
   TransportMode transport_mode = 17;                  // Transport mode used for this allocation
   string allocation_key = 18;                           // Server-side allocation key (for pull-based transfer)
+  bool host_resident = 29;                            // Results are in host-resident memory (only when allow_host_resident_results was honoured)
 }
 
 // CIR Results memory deallocation request (Batch style)
@@ -635,11 +649,11 @@ message ServerLogMessage {
 // S3 connection credentials (reusable across requests, no per-request output path)
 message GisS3Config {
   string bucket = 1;                  // S3 bucket name
-  string endpoint_url = 2;           // S3/MinIO endpoint URL (default "")
+  string endpoint_url = 2;           // S3 endpoint URL (default "")
   string region = 3;                  // AWS region (default "us-east-1")
   string access_key = 4;             // S3 access key (optional)
   string secret_key = 5;             // S3 secret key (optional)
-  string provider = 6;               // S3 provider: "minio", "aws"
+  string provider = 6;               // S3 provider: "s3compatible", "aws"
 }
 
 // Mirrors HARMONIZE_PARAMS in the GIS pipeline.
@@ -688,6 +702,7 @@ message OSMTaskConfig {
   bool cesium3dtiles_veg_instanced = 21;
   optional TerraformConfig terraform_config = 22;
   optional double terrain_clip_margin = 23;
+  optional bool disable_mobility = 24;         // Skip mobility mesh; omit to let GIS default (true)
 }
 
 // GML map generation task configuration
@@ -711,6 +726,7 @@ message GMLTaskConfig {
   bool cesium3dtiles_veg_instanced = 19;
   optional TerraformConfig terraform_config = 20;
   optional double terrain_clip_margin = 21;
+  optional bool disable_mobility = 22;         // Skip mobility mesh; omit to let GIS default (true)
 }
 
 // GIS map preparation request

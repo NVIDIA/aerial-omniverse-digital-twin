@@ -20,43 +20,43 @@ describe("createDataSourceSlice", () => {
   });
 
   describe("Initial state (getInitialDataSourceType)", () => {
-    it("should default to minio when no value in localStorage", () => {
-      expect(slice.dataSourceType).toBe("minio");
+    it("should default to s3 when no value in localStorage", () => {
+      expect(slice.dataSourceType).toBe("s3");
     });
 
-    it("should use saved minio from localStorage", () => {
-      localStorage.setItem(STORAGE_KEY, "minio");
+    it("should use saved s3 from localStorage", () => {
+      localStorage.setItem(STORAGE_KEY, "s3");
       const s = createDataSourceSlice(mockSet, null);
-      expect(s.dataSourceType).toBe("minio");
+      expect(s.dataSourceType).toBe("s3");
     });
 
-    it("should default to minio when saved value is invalid", () => {
+    it("should default to s3 when saved value is invalid", () => {
       localStorage.setItem(STORAGE_KEY, "invalid");
       const s = createDataSourceSlice(mockSet, null);
-      expect(s.dataSourceType).toBe("minio");
+      expect(s.dataSourceType).toBe("s3");
     });
 
-    it("should default to minio when localStorage throws", () => {
+    it("should default to s3 when localStorage throws", () => {
       const spy = vi
         .spyOn(Storage.prototype, "getItem")
         .mockImplementation(() => {
           throw new Error("fail");
         });
       const s = createDataSourceSlice(mockSet, null);
-      expect(s.dataSourceType).toBe("minio");
+      expect(s.dataSourceType).toBe("s3");
       spy.mockRestore();
     });
   });
 
   describe("setDataSourceType", () => {
-    it("should call set with minio", () => {
-      slice.setDataSourceType("minio");
-      expect(mockSet).toHaveBeenCalledWith({ dataSourceType: "minio" });
+    it("should call set with s3", () => {
+      slice.setDataSourceType("s3");
+      expect(mockSet).toHaveBeenCalledWith({ dataSourceType: "s3" });
     });
 
-    it("should persist minio to localStorage", () => {
-      slice.setDataSourceType("minio");
-      expect(localStorage.getItem(STORAGE_KEY)).toBe("minio");
+    it("should persist s3 to localStorage", () => {
+      slice.setDataSourceType("s3");
+      expect(localStorage.getItem(STORAGE_KEY)).toBe("s3");
     });
 
     it("should handle localStorage errors gracefully", () => {
@@ -66,7 +66,7 @@ describe("createDataSourceSlice", () => {
       const consoleSpy = vi
         .spyOn(console, "error")
         .mockImplementation(() => {});
-      slice.setDataSourceType("minio");
+      slice.setDataSourceType("s3");
       expect(consoleSpy).toHaveBeenCalled();
       spy.mockRestore();
       consoleSpy.mockRestore();

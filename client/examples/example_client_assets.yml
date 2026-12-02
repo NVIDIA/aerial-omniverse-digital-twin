@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-du: test_data/assets/du.json
 ru: test_data/assets/gnb.json
 ue: test_data/assets/ue.json
 materials: test_data/assets/materials.json

@@ -11,19 +11,63 @@ This page covers optional features beyond the core workflow described in
 Coordinate forms and projection
 -------------------------------
 
+Every length of a configuration is in meters, and so is every Cartesian
+coordinate: ``x`` and ``y`` are meters from the map origin, and ``z`` is
+the absolute height in meters in the map frame. ``lat`` and ``lon`` are
+degrees, and ``alt`` is meters above the terrain. asim_em converts each
+point to map units once, when it reads the configuration (Cartesian
+values are divided by the map's ``meters_per_unit``; ``lat``/``lon`` go
+through the map's projection), so map units never appear in a
+configuration. The same holds for the RU positions, the UE waypoints and
+the spawn zone.
+
 ============================================  ===  ===========================================================
 Position factory                              dim  asim_em projection (z computation)
 ============================================  ===  ===========================================================
 ``Position.georef(lat, lon)``                 2    Project to map surface; z = terrain top **including** buildings
-``Position.cartesian(x, y)``                  2    Project to map surface; z = terrain top **including** buildings
-``Position.georef(lat, lon, alt)``            3    z = terrain_z + alt / meters_per_unit (terrain only, no buildings)
-``Position.cartesian(x, y, z)``               3    Passthrough; z is preserved as given
+``Position.cartesian(x, y)``                  2    x, y in meters; project to map surface; z = terrain top **including** buildings
+``Position.georef(lat, lon, alt)``            3    z = terrain_z + alt / meters_per_unit (alt in meters; terrain only, no buildings)
+``Position.cartesian(x, y, z)``               3    x, y, z in meters; z is the absolute height, kept as given
 ============================================  ===  ===========================================================
 
 For UE waypoint lists, every waypoint of the same UE must share the same
 dim. The ``UE.add_waypoint`` API enforces this eagerly.
 ``SimConfig.add_spawn_zone`` accepts
 only 2D points (asim_em hard-codes ``dim=2`` when projecting them).
+
+At start-up asim_em logs one INFO line with the extents, in meters, of
+the Cartesian RU positions, UE waypoints and spawn-zone points, next to
+the map footprint (the box of the map tiles' ground planes) in meters,
+and refuses a Cartesian point that lies outside the footprint with an
+error that names the point, its value in meters and the footprint. A
+configuration written in map units (the convention before Cartesian
+coordinates became meters) is refused this way when its numbers fall off
+the map; divide every Cartesian ``x``, ``y`` and ``z`` by
+``1 / meters_per_unit`` (100 on a map in centimeters).
+
+Start-up layout checks
+~~~~~~~~~~~~~~~~~~~~~~
+
+Every receiver carries a detector sphere of radius *r*
+(``sim_em_sphere_radius``, meters). A layout that crowds these spheres
+makes every ray cross several of them from its launch on, and the trace
+costs more. Such a layout can be intended (a hall or a stadium with a few
+square meters per UE, two small cells a few meters apart) and is simulated
+as given, but a configuration whose numbers are in another unit produces
+one too, so asim_em warns at start-up, with a message that says what
+crowds the spheres and what would change it, when:
+
+* a spawn zone gives each procedural UE less than one sphere footprint
+  (``pi * r**2``) of area;
+* RUs at more than one site all lie inside a box whose diagonal is
+  shorter than ``4 * r`` (the sectors of one site, within ``r``, are one
+  site);
+* RUs lie inside UE receiver spheres at the first sample (every such RU
+  is listed, the ones inside the most spheres first).
+
+RU or UE positions outside the map footprint cannot be simulated and are
+refused with an error. A calibration run reuses the layout of the
+simulation it calibrates and is not checked again.
 
 Urban Mobility
 --------------
@@ -84,11 +128,23 @@ Explicit GeoJSON paths are used as-is. When vegetation is enabled, the
 vegetation asset model path comes from the required ``vegetation_assets`` entry
 in ``assets.yml`` and is emitted as
 ``gis.vegetation.vegetation_asset_path``.
+The asset's ``rf_properties`` set the canopy's RF flags: with
+``aerial_rf_transmission`` true (the default) a ray that crosses a canopy is
+attenuated by the ITU-R P.833 vegetation law, and with it false the canopy
+blocks every non-diffuse path that meets it.
+
+``enable_vegetation`` writes ``gis.vegetation.active: true``. The flag
+controls the pipeline's tree generation only: with it true, the trees of the
+GeoJSON replace the trees the map carries under
+``/World/vegetation/TreeInstancer``; with it false, no tree is generated and
+none is removed. Trees already in the map are always read, so a map that
+carries trees is simulated with them even when vegetation is not enabled.
 
 Material Calibration
 --------------------
 
-Override default material properties with calibration files:
+Override default material properties with calibration files, and choose
+which surfaces use which material with assignment files:
 
 .. code-block:: python
 
@@ -101,6 +157,101 @@ Override default material properties with calibration files:
    # Vegetation materials
    config.add_material_definition("path/to/veg_defs.json", GeoTargets.VEG)
    config.add_material_assignment("path/to/veg_assigns.json", GeoTargets.VEG)
+
+Definition files are read after the section's ``default`` file, in the order
+added. A material name that an earlier file already defines is replaced by the
+later definition, which keeps the earlier material id: a definition file can
+change a standard material such as ``concrete`` by naming it.
+
+.. _material-assignment-files:
+
+Material assignment files
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On a map whose meshes carry ``primvars:GlobalSurfaceHash``, the material of
+each triangle comes from the assignment files, not from the map. An
+assignment file is a JSON object that maps a hash to a material name:
+
+.. code-block:: json
+
+   {
+     "1111111111111111111": "brick",
+     "2222222222222222222": "glass",
+     "3333333333333333333": "metal"
+   }
+
+``examples/material_assignment_example.json`` holds this template; replace the
+placeholder hashes with the hashes of your map. The name may be any material
+of the section's ``default`` file, such as the standard names ``concrete``,
+``brick``, ``plasterboard``, ``glass``, ``metal`` or ``medium_dry_ground``, or
+any material of an added definition file. An unknown name fails the run. For
+vegetation, the keys are the ``vegetation:MaterialHash`` values of the
+vegetation instances and the names come from ``sim.VegetationMaterials``.
+
+The file is yours to write; it is not only a calibration output. The viewer's
+"Material Assignment" button exports it for the buildings you assign a
+material to. A calibration run writes the same format, with its own material
+names, in ``association.json``.
+
+The ``assignment`` key is a list, applied in order: for a hash present in
+several files, the later file wins. Each ``add_material_assignment`` call
+appends one file, and a calibration run appends its own file last, so a
+calibrated assignment takes precedence over the files before it. In YAML:
+
+.. code-block:: yaml
+
+   sim:
+     Materials:
+       default: test_data/assets/materials.json
+       calibration:
+         assignment:
+         - path/to/my_assignment.json      # applied first
+         - path/to/viewer_assignment.json  # wins for a hash in both files
+
+A triangle whose hash is in no file uses the first material of the
+``default`` file, ``concrete`` in the standard set. Each run logs one line
+about it: a WARNING that names the fallback material and counts the
+triangles without an entry for buildings, interiors and terrain, or an INFO
+line when every triangle is assigned. Vegetation instances get a line of their
+own. On maps from the map pipeline, every interior slab carries the one
+reserved key ``18446708889337462785`` (``0xFFFFE00000000001``, the class tile
+whose 19 high bits are all set), so an entry for that key sets the material
+of every slab at once; terrain triangles keep hash ``0``. Maps exported
+before this change carry hash ``0`` on interiors and terrain alike, where
+an entry for ``"0"`` applies to both.
+Meshes without ``primvars:GlobalSurfaceHash`` keep the material of their
+``primvars:MaterialTag`` and are not counted.
+
+Diffuse footprint in the calibration recompute
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Material fitting re-evaluates the amplitude of every exported ray path from
+its points. It therefore prices a far diffuse patch the way the solver did:
+by the area one launch ray's tube intercepts. Write ``dS`` for the surface
+element area of the mesh, ``L`` for the unfolded length from the launch
+point to the patch, ``N`` for the launched ray count and ``cos`` for the
+cosine of the launch-side leg at the patch. The effective area is then
+
+.. code-block:: text
+
+   A_eff = max(dS, 4 * pi * L^2 / (N * cos))
+
+Two rules share that expression and differ in where the ray that found the
+path was launched from:
+
+- Transmitter side (every ordinary diffuse path): ``L`` is the unfolded
+  length from the transmitter to the patch, ``N`` is the launched ray count
+  derived from ``emitted_rays_in_thousands`` and ``cos`` is the incident
+  leg's cosine at the patch.
+- Receiver side (scatter-first chains, typed emission, diffuse, one or more
+  reflections, reception): the solver builds these from the receiver with a
+  fixed fan of 10 242 directions, so ``L`` is the unfolded length from the
+  receiver through the reflection points to the patch, ``N`` is the fan's
+  ray count and ``cos`` is the receiver-side leg's cosine at the patch.
+
+The recompute selects the rule from the exported interaction sequence; the
+simulation itself is not affected, its taps already carry the solver's
+pricing.
 
 Calibration Runs
 ----------------
@@ -126,15 +277,13 @@ Digital Twin client and call ``client.run_calibration()``.
    config.add_calibration_measurement(
        ru_id=1,
        ue_id=1,
-       measurement_file="/opt/nvidia/aodt_sim/ru1_ue1.csv",
+       measurement_file="path/to/measurements/ru1_ue1.csv",
    )
    config.set_calibration_timeline(start=0, step=1, end=640)
    config.set_calibration_output("test_calibration_run/output")
 
 At export time, calibration YAML requires at least one measurement and a
-non-empty output folder key. ``set_calibration_execution_mode`` is optional and
-is normally omitted so the calibration pipeline derives the mode from the
-target flags.
+non-empty output folder key.
 
 Runnable examples:
 
@@ -170,6 +319,13 @@ Attributes are emitted under the ``sim.BldgExterior`` and
        building_ids=["bldg_01", "bldg_02"],  # specific buildings
    )
 
+Diffusion (``activate_diffusion``, emitted as ``AerialRFDiffuse``) also
+decides how a mesh's reflected power is shared. With diffusion off on a mesh,
+as on the interior buildings above, its specular reflections and wedge faces
+carry the whole reflected power; with diffusion on, the roughness law of the
+material (its scattering coefficient, or its RMS roughness) splits it between
+the specular and the diffuse part.
+
 Custom Antenna Patterns
 -----------------------
 
@@ -195,7 +351,7 @@ specific RUs or UEs:
    extra_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
    config.add_panel(extra_panel)
 
-   ru = Nodes.create_ru(ru_id=2, frequency_mhz=3600, du_id=1)
+   ru = Nodes.create_ru(ru_id=2, frequency_mhz=3600)
    ru.assign_panel(extra_panel)
    config.add_ru(ru)
 
@@ -219,15 +375,42 @@ Configure the EM ray tracing solver:
 
 .. code-block:: python
 
-   from _config import DiffusionModel
+   from _config import DiffusionModel, TruncationScope
 
    config.set_ray_tracing_model(
        diffuse_type=DiffusionModel.DIRECTIONAL,
        interactions=5,
-       max_num_paths_per_ant_pair=500,
+       max_num_paths_per_ant_pair=1000,
        emitted_rays_in_thousands=500,
-       fast_mode=False,
+       fast_mode=True,
+       max_num_transmissions=10,
+       rx_sphere_radius_m=2.0,
    )
+   config.set_em_solver_footprint(
+       truncation_scope=TruncationScope.COMMON_SET,
+       vram_budget_bytes=0,
+   )
+   config.set_ray_tracing_diagnostics(write_truncation_receipts=True)
+
+Fast mode is the default. The solver traces the receiver centres and
+derives the per-antenna-pair records from those centre paths; the
+``raypaths`` table then holds one centroid ray per path per RU-UE pair.
+``fast_mode=False`` selects slow mode, which traces every antenna pair
+at every symbol; a configuration file selects it with
+``sim_em_fast_mode: false`` under the Scenario attributes.
+
+``rx_sphere_radius_m`` is always emitted as ``sim_em_sphere_radius``.
+The default ``2.0`` overrides a different asset-authored radius even
+when the caller does not pass the new argument.
+
+CIR angle buffers are not authored in Start YAML. Pass the required
+``write_cir_angles`` argument to ``allocate_cirs_memory`` instead; the
+simulation itself never reads them and runs with them off. The
+latest client and server must be deployed together. When
+``write_cir_angles=False``, ``allocation.validate_angles_allocation`` is false,
+individual angle accessors raise, and ``to_numpy_all_cir`` still
+returns the ``angles_of_departure`` and ``angles_of_arrival`` keys as
+empty dictionaries.
 
 .. TODO: Not matured yet, may change in future releases
 .. Bulk Attribute Updates
@@ -274,13 +457,14 @@ After adding elements to the config, you can retrieve and modify them:
    # Retrieve mutable references
    ue = config.get_ue(1)
    ru = config.get_ru(1)
-   du = config.get_du(1)
    panel = config.get_panel(2)
 
    # Modify
    ue.set_radiated_power(20.0)
    ue.clear_waypoints()
    ue.add_waypoint(Position.georef(35.664, 139.747))
+   ru.set_fft_size(2048)
+   ru.set_subcarrier_spacing(15.0)
 
    # Remove a UE entirely
    config.remove_ue(1)

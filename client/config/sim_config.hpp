@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 // AODT Config - SimConfig class and YAML emission helpers
 
@@ -7,10 +9,14 @@
 
 #include "prim_collections.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <functional>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <unordered_set>
 
 #include <yaml-cpp/yaml.h>
@@ -24,7 +30,7 @@ struct S3Config {
   std::string region = "us-east-1";
   std::string accessKey;
   std::string secretKey;
-  std::string provider; // "minio", "aws"
+  std::string provider; // "s3compatible", "aws"
 };
 
 //=============================================================================
@@ -42,7 +48,7 @@ struct S3Config {
  * 1. Create config with scene and mode
  * 2. Set global simulation parameters (batches, timeline, seed, etc.)
  * 3. Create and configure panels
- * 4. Create network elements (DU, RU, UE) with automatic validation
+ * 4. Create network elements (RU, UE) with automatic validation
  * 5. Generate YAML output
  *
  * Example:
@@ -51,12 +57,12 @@ struct S3Config {
  * config.setSimulationID("my_sim");
  * config.setNumBatches(1);
  *
- * Panel uePanel = Panel::createPanel({AntennaElement::Isotropic}, 3600);
- * config.setDefaultPanelUE(uePanel);
+ * Panel ruPanel = Panel::createPanel({AntennaElement::Isotropic}, 3600);
+ * config.setDefaultPanelRU(ruPanel);
  *
- * DU du = Nodes::createDU(1, 3600);
- * du.setPosition(Position::cartesian(0, 0, 100));
- * config.addDU(du);
+ * RU ru = Nodes::createRU(1, 3600);
+ * ru.setPosition(Position::cartesian(0, 0, 1)); // metres
+ * config.addRU(ru);
  *
  * config.toYaml("output.yml");
  * @endcode
@@ -67,25 +73,20 @@ public:
    * @brief Construct configuration builder.
    * @param sceneUrl Scene URL — S3 key prefix (e.g. "test_data/maps/tokyo") or
    *        local absolute path. Used as-is, no prefix prepending.
-   * @param mode Simulation mode (EM or RAN), default EM.
+   * @param mode Simulation mode, default EM.
    * @param assetConfigPath Path to assets.yml (required). Each entry is
    *        a complete S3 key or local path — no 'home' prefix.
    * @throws std::runtime_error if assetConfigPath is empty or can't be loaded.
    */
   explicit SimConfig(const std::string &sceneUrl, SimMode mode = SimMode::EM,
-                     const std::string &assetConfigPath = "")
-      : m_mode(mode) {
+                     const std::string &assetConfigPath = "") {
+    (void)mode;
     if (assetConfigPath.empty()) {
       throw std::runtime_error(
           "assetConfigPath is required. Provide a path to assets.yml.");
     }
     loadDefaultAssetPaths(assetConfigPath);
     m_sceneUrl = sceneUrl;
-
-    // Initialize Scenario based on mode
-    m_scenario.m_isFullSim = (mode == SimMode::RAN);
-    m_scenario.m_enableWideband = (mode == SimMode::RAN);
-    m_scenario.m_simulationMode = (mode == SimMode::RAN ? 1 : 0);
   }
 
   //============== YAML Import Factory ==============
@@ -181,13 +182,6 @@ public:
           "Cannot provide neither.");
     }
 
-    if (m_mode == SimMode::RAN) {
-      if (duration.has_value() || interval.has_value()) {
-        throw std::logic_error(
-            "RAN mode: use slots/realizations, not duration/interval");
-      }
-    }
-
     if (duration.has_value() || interval.has_value()) {
       m_scenario.m_simulationMode = 0;
       m_scenario.m_duration =
@@ -227,9 +221,43 @@ public:
     if (table == DBTable::CFRS) {
       m_scenario.m_enableWideband = true;
     }
-    if (table == DBTable::TELEMETRY && !m_scenario.m_isFullSim) {
-      throw std::logic_error("Telemetry is only supported in RAN mode");
-    }
+  }
+
+  /**
+   * @brief Remove all result tables from the persist allow-list.
+   *
+   * After this call, emitted YAML has `opt_in_tables: []` and the
+   * simulation does not write CIRs, CFRs, or raypaths to ClickHouse
+   * unless `addTableToDb` is called again.
+   */
+  void clearOptInTables() { m_DBTable.clear(); }
+
+  /**
+   * @brief Select where the simulation runs the result-table inserts.
+   *
+   * Written as `db.worker_mode` in the emitted YAML. "thread", the
+   * simulation's default, runs the inserts on worker threads of the
+   * simulation process and reads the results without copying them.
+   * "process" runs them in forked worker processes: slower, because the
+   * results are copied to each worker, but a fault inside an insert does
+   * not stop the simulation. The key is written only after this call, so
+   * a configuration that never calls it emits the same YAML as before.
+   *
+   * @param mode  "thread" or "process"
+   * @throws std::invalid_argument if mode is neither "thread" nor "process"
+   */
+  void setDBWorkerMode(const std::string &mode) {
+    validateDBWorkerMode(mode, "");
+    m_dbWorkerMode = mode;
+  }
+
+  /**
+   * @brief Database worker mode set by setDBWorkerMode() or read from YAML.
+   * @return "thread", "process", or an empty string when not set (the
+   *         simulation then uses its default, thread)
+   */
+  [[nodiscard]] const std::string &dbWorkerMode() const {
+    return m_dbWorkerMode;
   }
 
   /**
@@ -375,12 +403,31 @@ public:
                      int interactions = defaultInteractions,
                      int maxNumPathsPerAntPair = defaultMaxNumPathsPerAntPair,
                      int emittedRaysInThousands = defaultEmittedRaysInThousands,
-                     bool fastMode = false) {
+                     bool fastMode = defaultFastMode,
+                     int maxNumTransmissions = defaultMaxNumTransmissions,
+                     double rxSphereRadiusM = defaultRxSphereRadiusM) {
+    validateMaxNumTransmissions(maxNumTransmissions);
+    validateRxSphereRadiusM(rxSphereRadiusM);
     m_scenario.m_diffuseType = static_cast<int>(diffuseType);
     m_scenario.m_interactions = interactions;
     m_scenario.m_maxNumPathsPerAntPair = maxNumPathsPerAntPair;
     m_scenario.m_emittedRaysInThousands = emittedRaysInThousands;
     m_scenario.m_fastMode = fastMode;
+    m_scenario.m_maxNumTransmissions = maxNumTransmissions;
+    m_scenario.m_rxSphereRadiusM = rxSphereRadiusM;
+  }
+
+  void
+  setEMSolverFootprint(TruncationScope truncationScope = defaultTruncationScope,
+                       std::int64_t vramBudgetBytes = defaultVramBudgetBytes) {
+    validateTruncationScope(static_cast<int>(truncationScope));
+    validateVramBudgetBytes(vramBudgetBytes);
+    m_scenario.m_truncationScope = truncationScope;
+    m_scenario.m_vramBudgetBytes = vramBudgetBytes;
+  }
+
+  void setRayTracingDiagnostics(bool writeTruncationReceipts = true) {
+    m_scenario.m_writeTruncationReceipts = writeTruncationReceipts;
   }
 
   //=========================================================================
@@ -457,41 +504,6 @@ public:
   }
 
   //=========================================================================
-  // DU Factory and Management
-  //=========================================================================
-
-  /**
-   * @brief Add a DU to the configuration.
-   *
-   * Takes @p du by value (one-way transfer). The config owns the copy;
-   * further changes to the caller's DU object have no effect. Use
-   * getDU(id) for post-add mutation.
-   */
-  void addDU(DU du) {
-    if (!m_panelContainer.contains(m_scenario.m_defaultPanelRU)) {
-      throw std::runtime_error(
-          "Default RU panel ID '" +
-          std::to_string(m_scenario.m_defaultPanelRU) +
-          "' not found. Add and set default RU panel first.");
-    }
-    auto &panel = m_panelContainer.find(m_scenario.m_defaultPanelRU);
-
-    if (panel.isFileBased()) {
-      if (du.m_numAntennas == defaultNumAntennasDU) {
-        // File-based panel: cannot auto-derive antenna count.
-        // User must have called du.set_num_antennas() explicitly.
-      }
-    } else {
-      if (std::abs(du.frequency() - panel.frequency()) > 0.1) {
-        throw std::runtime_error(
-            "DU frequency doesn't match RU panel frequency");
-      }
-      du.setNumAntennas(panel.numAntennas());
-    }
-    m_duContainer.addPrim(std::move(du));
-  }
-
-  //=========================================================================
   // RU Factory and Management
   //=========================================================================
 
@@ -503,9 +515,6 @@ public:
    * getRU(id) for post-add mutation.
    */
   void addRU(RU ru) {
-    if (ru.duId() <= 0) {
-      throw std::runtime_error("RU DU ID must be positive");
-    }
     if (ru.frequency() <= 0) {
       throw std::runtime_error("RU frequency must be positive");
     }
@@ -518,25 +527,12 @@ public:
       throw std::runtime_error("Panel ID '" + std::to_string(ru.m_panelId) +
                                "' not found. Add the panel first.");
     }
-    if (!m_duContainer.contains(ru.duId())) {
-      throw std::runtime_error("DU with ID " + std::to_string(ru.duId()) +
-                               " not found. Add DU first.");
-    }
 
     auto &panel = m_panelContainer.find(ru.m_panelId);
-    auto &du = m_duContainer.find(ru.duId());
 
     if (!panel.isFileBased()) {
       if (std::abs(panel.frequency() - ru.frequency()) > 0.1) {
         throw std::runtime_error("RU frequency doesn't match panel frequency");
-      }
-      if (du.m_numAntennas != panel.numAntennas()) {
-        throw std::logic_error(
-            "RU " + std::to_string(ru.id()) + " is equipped with panel_" +
-            std::to_string(panel.id()) + " which has " +
-            std::to_string(panel.numAntennas()) + " antennas, but du_" +
-            std::to_string(ru.duId()) + " has " +
-            std::to_string(du.m_numAntennas) + " antennas");
       }
     }
 
@@ -602,14 +598,6 @@ public:
     return m_ruContainer.find(ruId);
   }
 
-  DU &getDU(int duId) {
-    if (!m_duContainer.contains(duId)) {
-      throw std::runtime_error("DU with ID " + std::to_string(duId) +
-                               " not found");
-    }
-    return m_duContainer.find(duId);
-  }
-
   Panel &getPanel(int panelId) {
     if (!m_panelContainer.contains(panelId)) {
       throw std::runtime_error("Panel with ID " + std::to_string(panelId) +
@@ -664,11 +652,11 @@ public:
    *        unspecified order.
    *
    * Compile-time dispatch over @p Prim. Supported types are `RU`, `UE`,
-   * `DU`, and `Panel`; instantiating with any other type triggers a
+   * and `Panel`; instantiating with any other type triggers a
    * `static_assert`. The order of returned ids reflects the underlying
    * unordered_map and must be treated as unspecified.
    *
-   * @tparam Prim One of `RU`, `UE`, `DU`, `Panel`.
+   * @tparam Prim One of `RU`, `UE`, `Panel`.
    * @return Vector of ids of all currently added prims of that type.
    */
   template <typename Prim> std::vector<int> getPrimIds() const {
@@ -685,8 +673,6 @@ public:
       return collectIds(m_ruContainer);
     } else if constexpr (std::is_same_v<Prim, UE>) {
       return collectIds(m_ueContainer);
-    } else if constexpr (std::is_same_v<Prim, DU>) {
-      return collectIds(m_duContainer);
     } else if constexpr (std::is_same_v<Prim, Panel>) {
       return collectIds(m_panelContainer);
     } else {
@@ -968,7 +954,23 @@ public:
   }
 
   /**
-   * @brief Add a material calibration assignment file.
+   * @brief Add a material assignment file.
+   *
+   * The file is a JSON object `{"<GlobalSurfaceHash>": "<material name>"}`
+   * that maps a map triangle's primvars:GlobalSurfaceHash (for vegetation,
+   * an instance's vegetation:MaterialHash) to a material name. Any material
+   * of the section's default file (the standard names such as concrete,
+   * brick or glass) or of an added definition file is accepted; an unknown
+   * name fails the run. The file can be written by hand or exported by the
+   * viewer's "Material Assignment" button; it does not have to come from a
+   * calibration run.
+   *
+   * Each call appends one file. The files are applied in the order added,
+   * and for a hash present in several files the later file wins; a
+   * calibration run appends its own file last. A triangle whose hash has no
+   * entry uses the first material of the default file, and the run logs a
+   * WARNING with the number of such triangles per mesh type.
+   *
    * @param file  Path to the assignment JSON file.
    * @param target  BLDG for sim.Materials, VEG for sim.VegetationMaterials.
    */
@@ -1027,14 +1029,13 @@ public:
     cal.outputFolderKey = folderKey;
   }
 
-  void setCalibrationExecutionMode(const std::string &executionMode) {
+  void setCalibrationCodebook(const std::string &path) {
+    if (path.empty()) {
+      throw std::invalid_argument(
+          "Calibration codebook path must not be empty");
+    }
     CalibrationConfig &cal = requireCalibrationConfig();
-    cal.executionMode = executionMode;
-  }
-
-  void setCalibrationKeepLocalOutput(bool keepLocalOutput) {
-    CalibrationConfig &cal = requireCalibrationConfig();
-    cal.keepLocalOutput = keepLocalOutput;
+    cal.codebookPath = path;
   }
 
   //=========================================================================
@@ -1048,7 +1049,7 @@ public:
     using T_id = typename T_Prim::id_type;
 
     // Validate ID type at compile-time based on prim family:
-    //   int-id sections:    Panels, DUs, RUs, UEs
+    //   int-id sections:    Panels, RUs, UEs
     //   string-id sections: Materials, VegetationMaterials,
     //                       BldgExterior, BldgInterior
     if constexpr (std::is_same_v<T_id, int>) {
@@ -1057,8 +1058,6 @@ public:
         m_scenario.addAttributeUpdateGroup(attrs);
       } else if (primType == "Panels") {
         m_panelContainer.addAttributeUpdateGroup(ids, attrs);
-      } else if (primType == "DUs") {
-        m_duContainer.addAttributeUpdateGroup(ids, attrs);
       } else if (primType == "RUs") {
         m_ruContainer.addAttributeUpdateGroup(ids, attrs);
       } else if (primType == "UEs") {
@@ -1126,7 +1125,7 @@ public:
 
 private:
   struct ImportTag {};
-  explicit SimConfig(ImportTag) : m_mode(SimMode::EM) {}
+  explicit SimConfig(ImportTag) {}
 
   // === YAML import helpers ===
 
@@ -1182,13 +1181,19 @@ private:
           return AttributeValue{iv};
         }
       }
-      // Double attempt (full-consumption via from_chars)
-      {
-        const char *beg = raw.data();
-        const char *end = beg + raw.size();
-        double dv{};
-        auto [p, ec] = std::from_chars(beg, end, dv);
-        if (ec == std::errc{} && p == end) {
+      // Double attempt (full consumption). std::from_chars for floating
+      // point is unavailable in Apple's libc++ before macOS 26, and the
+      // macOS wheels target 13.0, so use strtod instead. Reject the inputs
+      // strtod accepts but from_chars would not: leading whitespace, a
+      // leading '+', and hexadecimal floats.
+      if (!raw.empty() &&
+          !std::isspace(static_cast<unsigned char>(raw.front())) &&
+          raw.front() != '+' && raw.find_first_of("xX") == std::string::npos) {
+        const char *beg = raw.c_str();
+        char *p = nullptr;
+        errno = 0;
+        const double dv = std::strtod(beg, &p);
+        if (errno == 0 && p == beg + raw.size()) {
           return AttributeValue{dv};
         }
       }
@@ -1243,6 +1248,20 @@ private:
     return *sp;
   }
 
+  /// Accept the two database worker modes the simulation knows.
+  /// @param mode  Value to check
+  /// @param where YAML path for the error message, empty for a setter call
+  /// @throws std::invalid_argument if mode is neither "thread" nor "process"
+  static void validateDBWorkerMode(const std::string &mode,
+                                   const std::string &where) {
+    if (mode != "thread" && mode != "process") {
+      throw std::invalid_argument(
+          "Unknown database worker mode '" + mode + "'" +
+          (where.empty() ? std::string{} : " at " + where) +
+          ": expected \"thread\" or \"process\"");
+    }
+  }
+
   static bool requireBool(const AttributeValue &v, const std::string &path) {
     const bool *bp = std::get_if<bool>(&v.value);
     if (!bp) {
@@ -1284,6 +1303,32 @@ private:
     throw std::runtime_error("Expected double (or int) at " + path);
   }
 
+  static void validateMaxNumTransmissions(int maxNumTransmissions) {
+    if (maxNumTransmissions < 0 || maxNumTransmissions > 10) {
+      throw std::invalid_argument("max_num_transmissions must be in [0, 10]");
+    }
+  }
+
+  static void validateRxSphereRadiusM(double rxSphereRadiusM) {
+    if (rxSphereRadiusM < 0.1 || rxSphereRadiusM > 2.0) {
+      throw std::invalid_argument("rx_sphere_radius_m must be in [0.1, 2.0]");
+    }
+  }
+
+  static TruncationScope validateTruncationScope(int truncationScope) {
+    if (truncationScope != static_cast<int>(TruncationScope::POOLED) &&
+        truncationScope != static_cast<int>(TruncationScope::COMMON_SET)) {
+      throw std::invalid_argument("truncation_scope has an invalid enum value");
+    }
+    return static_cast<TruncationScope>(truncationScope);
+  }
+
+  static void validateVramBudgetBytes(std::int64_t vramBudgetBytes) {
+    if (vramBudgetBytes < 0) {
+      throw std::invalid_argument("vram_budget_bytes must be non-negative");
+    }
+  }
+
   static std::optional<const AttributeMap *>
   optionalMap(const AttributeMap &m, const std::string &key,
               const std::string &path) {
@@ -1310,6 +1355,7 @@ private:
     s3.bucket = requireString(requireKey(m, "bucket", path), path + ".bucket");
     s3.provider =
         requireString(requireKey(m, "provider", path), path + ".provider");
+    _rejectDeprecatedS3Provider(s3.provider, path + ".provider");
     if (hasKey(m, "region")) {
       s3.region =
           requireString(requireKey(m, "region", path), path + ".region");
@@ -1437,6 +1483,7 @@ private:
     m_parquetS3Configs.clear();
     m_parquetIceberg.reset();
     m_s3Config.reset();
+    m_dbWorkerMode.clear();
 
     // --- Required fields ---
     m_simID = requireString(requireKey(db, "sim_id", "$.db"), "$.db.sim_id");
@@ -1460,6 +1507,15 @@ private:
     if (hasKey(db, "db_notes")) {
       m_dbNotes =
           requireString(requireKey(db, "db_notes", "$.db"), "$.db.db_notes");
+    }
+    if (hasKey(db, "worker_mode")) {
+      // An empty value selects the simulation's default, as if not set.
+      const std::string mode = requireString(
+          requireKey(db, "worker_mode", "$.db"), "$.db.worker_mode");
+      if (!mode.empty()) {
+        validateDBWorkerMode(mode, "$.db.worker_mode");
+        m_dbWorkerMode = mode;
+      }
     }
 
     // --- Optional collection fields ---
@@ -1536,6 +1592,7 @@ private:
         }
         ps3.provider = requireString(requireKey(sm, "provider", spath),
                                      spath + ".provider");
+        _rejectDeprecatedS3Provider(ps3.provider, spath + ".provider");
         ps3.region = hasKey(sm, "region")
                          ? requireString(requireKey(sm, "region", spath),
                                          spath + ".region")
@@ -1669,7 +1726,6 @@ private:
     hydrateScenario(scenario);
 
     hydratePanels(sim);
-    hydrateDUs(sim);
     hydrateRUs(sim);
     hydrateUEs(sim);
 
@@ -1750,10 +1806,6 @@ private:
 
   static ImportDescriptorTable<Scenario> makeScenarioImportTable() {
     ImportDescriptorTable<Scenario> table;
-    table["sim_is_full"] = [](Scenario &s, const AttributeValue &v,
-                              const std::string &p) {
-      s.m_isFullSim = requireBool(v, p);
-    };
     table["sim_simulation_mode"] = [](Scenario &s, const AttributeValue &v,
                                       const std::string &p) {
       s.m_simulationMode = requireInt(v, p);
@@ -1846,12 +1898,37 @@ private:
                                    const std::string &p) {
       s.m_fastMode = requireBool(v, p);
     };
+    table["sim_em_max_num_transmissions"] =
+        [](Scenario &s, const AttributeValue &v, const std::string &p) {
+          const int transmissions = requireInt(v, p);
+          validateMaxNumTransmissions(transmissions);
+          s.m_maxNumTransmissions = transmissions;
+        };
+    table["sim_em_sphere_radius"] = [](Scenario &s, const AttributeValue &v,
+                                       const std::string &p) {
+      const double radius = requireDouble(v, p);
+      validateRxSphereRadiusM(radius);
+      s.m_rxSphereRadiusM = radius;
+    };
+    table["sim_em_truncation_scope"] = [](Scenario &s, const AttributeValue &v,
+                                          const std::string &p) {
+      s.m_truncationScope = validateTruncationScope(requireInt(v, p));
+    };
+    table["sim_em_write_truncation_receipts"] =
+        [](Scenario &s, const AttributeValue &v, const std::string &p) {
+          s.m_writeTruncationReceipts = requireBool(v, p);
+        };
+    table["sim_em_vram_budget_bytes"] = [](Scenario &s, const AttributeValue &v,
+                                           const std::string &p) {
+      const std::int64_t budget = requireInt64(v, p);
+      validateVramBudgetBytes(budget);
+      s.m_vramBudgetBytes = budget;
+    };
     return table;
   }
 
   // hydrateScenario: hydrate m_scenario from the Scenario section map via the
-  // descriptor table, then derive m_mode from m_scenario.m_isFullSim and
-  // validate the final typed Scenario state.
+  // descriptor table, then validate the final typed Scenario state.
   void hydrateScenario(const AttributeMap &scenario) {
     // 1. Require Scenario.default (asset path).
     m_assetPaths.scenario =
@@ -1860,8 +1937,6 @@ private:
 
     // 2. Process Scenario.update[] list (optional).
     if (!hasKey(scenario, "update")) {
-      // No update list: default mode = EM.
-      m_mode = SimMode::EM;
       return;
     }
 
@@ -1887,7 +1962,6 @@ private:
       }
     }
 
-    m_mode = m_scenario.m_isFullSim ? SimMode::RAN : SimMode::EM;
     m_scenario.validateGeneratedImport();
   }
 
@@ -2111,38 +2185,6 @@ private:
     m_nextPanelId = std::max(initialPanelId, maxId + 1);
   }
 
-  // --- DU descriptor table ---
-
-  static const ImportDescriptorTable<DU> &duImportTable() {
-    static const ImportDescriptorTable<DU> table = makeDUImportTable();
-    return table;
-  }
-
-  static ImportDescriptorTable<DU> makeDUImportTable() {
-    ImportDescriptorTable<DU> table;
-    table["aerial_du_reference_freq"] = [](DU &du, const AttributeValue &v,
-                                           const std::string &p) {
-      du.m_frequencyMHz = requireDouble(v, p);
-    };
-    table["aerial_du_num_antennas"] = [](DU &du, const AttributeValue &v,
-                                         const std::string &p) {
-      du.m_numAntennas = requireInt(v, p);
-    };
-    table["aerial_du_fft_size"] = [](DU &du, const AttributeValue &v,
-                                     const std::string &p) {
-      du.m_fftSize = requireInt(v, p);
-    };
-    table["aerial_du_subcarrier_spacing"] = [](DU &du, const AttributeValue &v,
-                                               const std::string &p) {
-      du.m_subcarrierSpacing = requireDouble(v, p);
-    };
-    table["aerial_du_max_channel_bandwidth"] =
-        [](DU &du, const AttributeValue &v, const std::string &p) {
-          du.m_maxChannelBandwidth = requireDouble(v, p);
-        };
-    return table;
-  }
-
   // --- RU descriptor table ---
 
   static const ImportDescriptorTable<RU> &ruImportTable() {
@@ -2164,13 +2206,13 @@ private:
                                             const std::string &p) {
       ru.m_radiatedPowerDbm = requireDouble(v, p);
     };
-    table["aerial_gnb_du_id"] = [](RU &ru, const AttributeValue &v,
-                                   const std::string &p) {
-      ru.m_duId = requireInt(v, p);
+    table["aerial_gnb_fft_size"] = [](RU &ru, const AttributeValue &v,
+                                      const std::string &p) {
+      ru.setFFTSize(requireInt(v, p));
     };
-    table["aerial_gnb_du_manual_assign"] = [](RU &ru, const AttributeValue &v,
-                                              const std::string &p) {
-      ru.m_duManualAssign = requireBool(v, p);
+    table["aerial_gnb_subcarrier_spacing"] = [](RU &ru, const AttributeValue &v,
+                                                const std::string &p) {
+      ru.setSubcarrierSpacing(requireDouble(v, p));
     };
     table["aerial_gnb_height"] = [](RU &ru, const AttributeValue &v,
                                     const std::string &p) {
@@ -2208,10 +2250,6 @@ private:
                                    const std::string &p) {
       ue.m_isManual = requireBool(v, p);
     };
-    table["aerial_ue_bler_target"] = [](UE &ue, const AttributeValue &v,
-                                        const std::string &p) {
-      ue.m_blerTarget = requireDouble(v, p);
-    };
     table["aerial_ue_initial_mech_azimuth"] =
         [](UE &ue, const AttributeValue &v, const std::string &p) {
           ue.m_initialMechAzimuth = requireDouble(v, p);
@@ -2235,52 +2273,6 @@ private:
     }
     // use_pathfinding defaults to true when absent (GPXSource default).
     return gpx;
-  }
-
-  // --- hydrateDUs: hydrate m_duContainer from the DUs section map ---
-
-  void hydrateDUs(const AttributeMap &sim) {
-    auto dusOpt = optionalMap(sim, "DUs", "$.sim");
-    if (!dusOpt) {
-      return;
-    }
-    const AttributeMap &dus = **dusOpt;
-
-    m_assetPaths.du = requireString(requireKey(dus, "default", "$.sim.DUs"),
-                                    "$.sim.DUs.default");
-
-    auto addListOpt = optionalList(dus, "add", "$.sim.DUs");
-    if (addListOpt) {
-      const AttributeList *addListPtr = *addListOpt;
-      const std::string addPath = "$.sim.DUs.add";
-      for (std::size_t i = 0; i < addListPtr->size(); ++i) {
-        const std::string ipath = addPath + "[" + std::to_string(i) + "]";
-        const AttributeMap &entry = requireMap((*addListPtr)[i], ipath);
-        const int id =
-            requireInt(requireKey(entry, "id", ipath), ipath + ".id");
-
-        if (m_duContainer.contains(id)) {
-          throw std::runtime_error("DU with ID " + std::to_string(id) +
-                                   " already exists (duplicate in DUs.add).");
-        }
-
-        DU du(id);
-        if (hasKey(entry, "position")) {
-          // Once `position` is present, `pos` is required — silently dropping
-          // the position on a misspelled inner key would lose data on
-          // round-trip. Matches the waypoint convention below.
-          const AttributeMap &posMap = requireMap(
-              requireKey(entry, "position", ipath), ipath + ".position");
-          const AttributeMap &posInner =
-              requireMap(requireKey(posMap, "pos", ipath + ".position"),
-                         ipath + ".position.pos");
-          du.setPosition(parsePosition(posInner, ipath + ".position.pos"));
-        }
-        m_duContainer.addPrim(std::move(du));
-      }
-    }
-
-    applyTypedUpdateGroups<DU>("DUs", dus, m_duContainer, duImportTable());
   }
 
   // --- hydrateRUs: hydrate m_ruContainer from the RUs section map ---
@@ -2312,7 +2304,9 @@ private:
 
         RU ru(id);
         if (hasKey(entry, "position")) {
-          // See DU note above: once `position` is present, `pos` is required.
+          // Once `position` is present, `pos` is required — silently dropping
+          // the position on a misspelled inner key would lose data on
+          // round-trip.
           const AttributeMap &posMap = requireMap(
               requireKey(entry, "position", ipath), ipath + ".position");
           const AttributeMap &posInner =
@@ -2681,6 +2675,9 @@ private:
       dbMap["db_author"] = AttributeValue{m_dbAuthor};
     if (!m_dbNotes.empty())
       dbMap["db_notes"] = AttributeValue{m_dbNotes};
+    // Only when set: a configuration that does not choose keeps today's YAML.
+    if (!m_dbWorkerMode.empty())
+      dbMap["worker_mode"] = AttributeValue{m_dbWorkerMode};
 
     AttributeList tables;
     for (const auto &table : m_DBTable) {
@@ -2926,11 +2923,12 @@ private:
     outputMap["folder_key"] = AttributeValue{cal.outputFolderKey};
     calMap["output"] = AttributeValue{std::move(outputMap)};
 
-    if (cal.executionMode.has_value()) {
-      calMap["execution_mode"] = AttributeValue{*cal.executionMode};
-    }
-    if (cal.keepLocalOutput) {
-      calMap["keep_local_output"] = AttributeValue{cal.keepLocalOutput};
+    if (cal.codebookPath.has_value()) {
+      AttributeMap codebookMap;
+      codebookMap["path"] = AttributeValue{*cal.codebookPath};
+      AttributeMap beamsMap;
+      beamsMap["codebook"] = AttributeValue{std::move(codebookMap)};
+      calMap["beams"] = AttributeValue{std::move(beamsMap)};
     }
 
     return calMap;
@@ -2981,8 +2979,7 @@ private:
     if (!m_panelContainer.empty())
       simMap["Panels"] = AttributeValue{buildPanelsSection()};
 
-    // DUs, RUs, UEs (SimConfigNode: asset, add, update)
-    simMap["DUs"] = AttributeValue{buildDUsSection()};
+    // RUs, UEs (SimConfigNode: asset, add, update)
     simMap["RUs"] = AttributeValue{buildRUsSection()};
     simMap["UEs"] = AttributeValue{buildUEsSection()};
 
@@ -3075,45 +3072,9 @@ private:
     return panelsMap;
   }
 
-  [[nodiscard]] AttributeMap buildDUsSection() const {
-    AttributeMap dusMap;
-    dusMap["default"] = AttributeValue{m_assetPaths.du};
-
-    AttributeList addList;
-    AttributeList updatesList;
-
-    for (const auto &[id, duRef] : sortedPrims(m_duContainer.prims())) {
-      const DU &du = duRef.get();
-      AttributeMap addEntry;
-      addEntry["id"] = AttributeValue{std::int32_t{du.id()}};
-      if (du.position()) {
-        AttributeMap posWrapper;
-        posWrapper["pos"] = AttributeValue{du.position()->toAttributeMap()};
-        addEntry["position"] = AttributeValue{std::move(posWrapper)};
-      }
-      addList.emplace_back(AttributeValue{std::move(addEntry)});
-
-      // Update entry
-      AttributeMap updateGroup;
-      AttributeList idsList{AttributeValue{std::int32_t{du.id()}}};
-      updateGroup["ids"] = AttributeValue{std::move(idsList)};
-      updateGroup["attributes"] = AttributeValue{du.toAttributeMap()};
-      updatesList.emplace_back(AttributeValue{std::move(updateGroup)});
-    }
-
-    // Additional update groups (from setAttributes)
-    appendContainerUpdateGroups(m_duContainer.updates(), updatesList);
-
-    if (!addList.empty()) {
-      dusMap["add"] = AttributeValue{std::move(addList)};
-    }
-    if (!updatesList.empty()) {
-      dusMap["update"] = AttributeValue{std::move(updatesList)};
-    }
-    return dusMap;
-  }
-
   [[nodiscard]] AttributeMap buildRUsSection() const {
+    _validateSharedRUWaveform();
+
     AttributeMap rusMap;
     rusMap["default"] = AttributeValue{m_assetPaths.ru};
 
@@ -3254,7 +3215,7 @@ private:
 
   static YAML::Node convertToYamlNode(const AttributeValue &av) {
     return std::visit(
-        [](auto &&val) -> YAML::Node {
+        [](const auto &val) -> YAML::Node {
           using T = std::decay_t<decltype(val)>;
           YAML::Node node;
 
@@ -3280,6 +3241,40 @@ private:
   //=========================================================================
   // Private Helpers
   //=========================================================================
+
+  void _validateSharedRUWaveform() const {
+    const auto rus = sortedPrims(m_ruContainer.prims());
+    if (rus.size() < 2) {
+      return;
+    }
+
+    const RU &reference = rus.front().second.get();
+    for (std::size_t index = 1; index < rus.size(); ++index) {
+      const RU &ru = rus[index].second.get();
+      const auto mismatchError = [&reference, &ru](const std::string &attribute,
+                                                   const auto &expected,
+                                                   const auto &actual) {
+        return std::runtime_error(
+            "All RUs must share " + attribute + ". RU " +
+            std::to_string(reference.id()) + "=" + std::to_string(expected) +
+            ", RU " + std::to_string(ru.id()) + "=" + std::to_string(actual));
+      };
+
+      if (ru.fftSize() != reference.fftSize()) {
+        throw mismatchError("aerial_gnb_fft_size", reference.fftSize(),
+                            ru.fftSize());
+      }
+      if (ru.subcarrierSpacingKHz() != reference.subcarrierSpacingKHz()) {
+        throw mismatchError("aerial_gnb_subcarrier_spacing",
+                            reference.subcarrierSpacingKHz(),
+                            ru.subcarrierSpacingKHz());
+      }
+      if (ru.frequency() != reference.frequency()) {
+        throw mismatchError("aerial_gnb_carrier_freq", reference.frequency(),
+                            ru.frequency());
+      }
+    }
+  }
 
   /**
    * @brief Build an ``ids`` AttributeList for YAML emission.
@@ -3346,26 +3341,54 @@ private:
     }
   }
 
+  /// S3 provider names from the MinIO-based local stack, renamed to
+  /// "s3compatible" when the local S3 service moved to VersityGW.
+  static bool _isDeprecatedS3Provider(const std::string &provider) {
+    return toLower(provider) == "minio";
+  }
+
+  /**
+   * @brief Reject a deprecated S3 provider read from an imported YAML.
+   * @param provider Provider value as written in the YAML.
+   * @param path YAML path of the provider field, used in the error message.
+   * @throws std::runtime_error if provider is deprecated
+   */
+  static void _rejectDeprecatedS3Provider(const std::string &provider,
+                                          const std::string &path) {
+    if (_isDeprecatedS3Provider(provider)) {
+      throw std::runtime_error(
+          "deprecated S3 provider '" + provider + "' detected at " + path +
+          ". Please use the aodt_config library (dt_client.config) to "
+          "regenerate the YAML with the latest S3 provider 's3compatible'.");
+    }
+  }
+
   static void _validateS3Config(const S3Config &s3config) {
     if (s3config.bucket.empty()) {
       throw std::invalid_argument("S3 bucket cannot be empty");
     }
-    auto lowerProvider = toLower(s3config.provider);
-    if (lowerProvider != "minio" && lowerProvider != "aws") {
-      throw std::invalid_argument("Unsupported S3 provider '" +
-                                  s3config.provider +
-                                  "'. Supported providers: 'minio', 'aws'");
-    }
-    if (lowerProvider == "minio" && s3config.endpointUrl.empty()) {
+    if (_isDeprecatedS3Provider(s3config.provider)) {
       throw std::invalid_argument(
-          "endpoint_url is required when provider is 'minio'");
+          "S3 provider '" + s3config.provider +
+          "' is deprecated; use 's3compatible'. The local S3 service is now "
+          "VersityGW (Compose service local-s3, http://local-s3:9000).");
     }
-    if (lowerProvider == "minio" && !s3config.endpointUrl.empty() &&
+    auto lowerProvider = toLower(s3config.provider);
+    if (lowerProvider != "s3compatible" && lowerProvider != "aws") {
+      throw std::invalid_argument(
+          "Unsupported S3 provider '" + s3config.provider +
+          "'. Supported providers: 's3compatible', 'aws'");
+    }
+    if (lowerProvider == "s3compatible" && s3config.endpointUrl.empty()) {
+      throw std::invalid_argument(
+          "endpoint_url is required when provider is 's3compatible'");
+    }
+    if (lowerProvider == "s3compatible" && !s3config.endpointUrl.empty() &&
         s3config.endpointUrl.rfind("http://", 0) != 0 &&
         s3config.endpointUrl.rfind("https://", 0) != 0) {
       throw std::invalid_argument(
-          "endpoint_url must start with 'http://' or 'https://' for MinIO "
-          "(got '" +
+          "endpoint_url must start with 'http://' or 'https://' for provider "
+          "'s3compatible' (got '" +
           s3config.endpointUrl + "')");
     }
   }
@@ -3435,8 +3458,9 @@ private:
     std::vector<CalibrationMeasurement> measurements;
     CalibrationTimelineConfig timeline;
     std::string outputFolderKey;
-    std::optional<std::string> executionMode;
-    bool keepLocalOutput{false};
+    // cal.beams.codebook.path: one RU codebook for every RU; beams are then
+    // frozen inputs, not calibration targets.
+    std::optional<std::string> codebookPath;
   };
 
   CalibrationConfig &ensureCalibrationConfig() {
@@ -3454,14 +3478,14 @@ private:
     return *m_calibrationConfig;
   }
 
-  SimMode m_mode;
   std::string m_sceneUrl;
-  std::unordered_set<std::string> m_DBTable{defaultChannelModelStr};
+  std::unordered_set<std::string> m_DBTable{};
   std::string m_simID;
   std::string m_dbHost{"clickhouse"};
   int m_dbPort{9000};
   std::string m_dbAuthor{defaultDbAuthor};
   std::string m_dbNotes;
+  std::string m_dbWorkerMode; // empty = not set, the simulation's default
   std::map<std::string, std::string> m_optInTablesOptions{{"raypaths", "full"}};
   bool m_parquetEnabled{false};
   int m_parquetMaxWorkers{2};
@@ -3485,7 +3509,6 @@ private:
   std::optional<SpawnZone> m_spawnZone;
   std::vector<Position> m_bboxWindow;
   PrimContainer<Panel> m_panelContainer;
-  PrimContainer<DU> m_duContainer;
   PrimContainer<RU> m_ruContainer;
   PrimContainer<UE> m_ueContainer;
   MaterialContainer m_materialContainer;
@@ -3517,7 +3540,6 @@ private:
         return path;
       };
 
-      m_assetPaths.du = readRequiredAssetPath("du");
       m_assetPaths.ru = readRequiredAssetPath("ru");
       m_assetPaths.ue = readRequiredAssetPath("ue");
       m_assetPaths.scenario = readRequiredAssetPath("scenario");

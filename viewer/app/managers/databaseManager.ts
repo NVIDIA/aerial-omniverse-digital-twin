@@ -4,7 +4,6 @@
  */
 
 import { radioUnitManager } from "./radioUnitManager";
-import { distributedUnitManager } from "./distributedUnitManager";
 import { scattererManager } from "./scattererManager";
 import { userEquipmentManager } from "./userEquipmentManager";
 import { raypathManager } from "./raypathManager";
@@ -12,20 +11,19 @@ import { panelManager } from "./panelManager";
 import { layerManager } from "./layerManager";
 import { scenarioManager } from "./scenarioManager";
 import { useViewerStore } from "@/store/viewerStore";
-import { minioClient } from "@/services/database";
+import { s3Client } from "@/services/database";
 import type { DataSourceType } from "@/store/slices/dataSourceSlice";
-import type { QueryResult } from "@/services/database/minioClient";
+import type { QueryResult } from "@/services/database/s3Client";
 
 /**
  * Manager class for database loading
- * Coordinates data managers and handles load logic (MinIO / Iceberg).
+ * Coordinates data managers and handles load logic (S3 / Iceberg).
  */
 export class DatabaseManager {
   private database: string | null = null;
-  private dataSourceType: DataSourceType = "minio";
+  private dataSourceType: DataSourceType = "s3";
 
   public readonly radioUnitManager = radioUnitManager;
-  public readonly distributedUnitManager = distributedUnitManager;
   public readonly scattererManager = scattererManager;
   public readonly userEquipmentManager = userEquipmentManager;
   public readonly raypathManager = raypathManager;
@@ -47,25 +45,25 @@ export class DatabaseManager {
   }
 
   async fetchData(tableName: string): Promise<QueryResult> {
-    if (minioClient.hasCatalog()) {
-      return await minioClient.queryViaCatalog(tableName);
+    if (s3Client.hasCatalog()) {
+      return await s3Client.queryViaCatalog(tableName);
     }
 
     const filename = `${tableName}.parquet`;
 
     if (tableName === "raypaths") {
-      return await minioClient.fetchRaypathsSharded({
+      return await s3Client.fetchRaypathsSharded({
         maxRaypaths: 50000,
         skipOnError: true,
       });
     }
 
-    return await minioClient.fetchParquetFile(filename);
+    return await s3Client.fetchParquetFile(filename);
   }
 
   isReady(): boolean {
     const viewer = useViewerStore.getState().cesiumViewer;
-    return viewer !== null && minioClient.isConnected();
+    return viewer !== null && s3Client.isConnected();
   }
 
   clearAll() {
@@ -75,38 +73,12 @@ export class DatabaseManager {
   }
 
   async loadRaypaths(): Promise<void> {
-    const generation = await raypathManager.load(this.database || "");
-    if (!raypathManager.isBaselineLoadCurrent(generation)) return;
-
-    const { maxVisibleRayPaths, raysSparsity } =
+    const { rayDisplayPercent, raysSparsity, maxVisibleRayPaths } =
       useViewerStore.getState().scenarioParams;
-    let rays = raypathManager.getAll();
-
-    if (raysSparsity > 1) {
-      const timeIndices = [...new Set(rays.map((r) => r.time_idx))].sort(
-        (a, b) => a - b,
-      );
-      const kept = new Set(
-        timeIndices.filter((_, i) => i % raysSparsity === 0),
-      );
-      rays = rays.filter((r) => kept.has(r.time_idx));
-    }
-
-    if (maxVisibleRayPaths > 0) {
-      const counts = new Map<string, number>();
-      rays = rays.filter((r) => {
-        const key = `${r.ru_id}-${r.ue_id}-${r.time_idx}`;
-        const count = counts.get(key) ?? 0;
-        if (count >= maxVisibleRayPaths) return false;
-        counts.set(key, count + 1);
-        return true;
-      });
-    }
-
-    if (raysSparsity > 1 || maxVisibleRayPaths > 0) {
-      if (!raypathManager.isBaselineLoadCurrent(generation)) return;
-      raypathManager.setAll(rays);
-    }
+    await raypathManager.load(this.database || "", rayDisplayPercent, {
+      raysSparsity,
+      maxVisibleRayPaths,
+    });
   }
 
   async loadScenario(): Promise<void> {
@@ -115,10 +87,6 @@ export class DatabaseManager {
 
   async loadRadioUnits(): Promise<void> {
     await this.radioUnitManager.load(this.database || "");
-  }
-
-  async loadDistributedUnits(): Promise<void> {
-    await this.distributedUnitManager.load(this.database || "");
   }
 
   async loadScatterers(): Promise<void> {
@@ -148,8 +116,8 @@ export class DatabaseManager {
     const { dataSourceType } = useViewerStore.getState();
     this.setDataSourceType(dataSourceType);
 
-    const minioDb = minioClient.getCurrentDatabase();
-    this.setDatabase(minioDb);
+    const s3Db = s3Client.getCurrentDatabase();
+    this.setDatabase(s3Db);
 
     try {
       const { triggerTimelineRefresh } = useViewerStore.getState();
@@ -157,7 +125,6 @@ export class DatabaseManager {
       await this.loadScenario();
       await this.loadPanels();
       await this.loadRadioUnits();
-      await this.loadDistributedUnits();
       await this.loadScatterers();
       await this.loadUserEquipments();
 

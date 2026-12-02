@@ -1,0 +1,19 @@
+# Build context allowlist.
+
+*
+!container/
+!container/**
+!CMakeLists.txt
+!pyproject.toml
+!README.md
+!mr_tests.sh
+!src/
+!src/**
+!tests/
+!tests/**
+!samples/
+!samples/**
+!examples/
+!examples/**
+!images/
+!images/**

@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #pragma once
 
@@ -11,8 +13,10 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <variant>
@@ -88,7 +92,7 @@ struct S3Config {
   std::string region = "us-east-1";
   std::string access_key;
   std::string secret_key;
-  std::string provider; // "minio", "aws"
+  std::string provider; // "s3compatible", "aws"
 };
 
 struct PrepareMapResult {
@@ -123,7 +127,9 @@ struct TerraformConfig {
 };
 
 struct BaseTaskConfig {
-  std::optional<std::string> ground_source = "terrarium";
+  // std::nullopt lets asim_gis pick the DEM (OSM: terrarium; GML: TINRelief,
+  // terrarium fallback). A set value requires include_elevation = true.
+  std::optional<std::string> ground_source = std::nullopt;
   std::string vegetation_source = "procedural";
   double vegetation_density = 50.0;
   double vegetation_scale_min = 0.8;
@@ -137,6 +143,7 @@ struct BaseTaskConfig {
   bool rough = true;
   std::optional<bool> include_elevation = std::nullopt;
   bool disable_interiors = false;
+  bool disable_mobility = true;
   std::optional<double> terrain_clip_margin = std::nullopt;
   std::optional<TerraformConfig> terraform_config = std::nullopt;
 };
@@ -169,6 +176,9 @@ public:
 
 #ifdef HAVE_CUDA
   static ScopedBuffer from_ipc(const std::string &ipc_handle) {
+    if (ipc_handle.size() != sizeof(cudaIpcMemHandle_t)) {
+      throw std::invalid_argument("Invalid CUDA IPC handle size");
+    }
     ScopedBuffer b(MemoryType::GPU, /*owns_ipc=*/true);
     cudaIpcMemHandle_t h{};
     std::memcpy(&h, ipc_handle.data(), sizeof(h));
@@ -226,6 +236,26 @@ private:
   MemoryType mem_type_ = MemoryType::GPU;
   bool owns_ipc_ = false;
 };
+
+// A bulk transfer arrives as a stream of chunks whose size the server
+// picks; its default is larger than gRPC's own 4 MiB receive limit, so a
+// channel built with the stock arguments rejects the very first chunk of a
+// result buffer. Every Digital Twin channel raises the limit to this value,
+// which covers the server's default chunk with room for the message header
+// and for a chunk size raised on the server.
+constexpr int kGrpcMaxReceiveMessageBytes = 64 * 1024 * 1024;
+
+/**
+ * Create a gRPC channel for a Digital Twin client.
+ *
+ * Use this instead of grpc::CreateChannel: a stock channel cannot receive a
+ * bulk transfer chunk (see kGrpcMaxReceiveMessageBytes).
+ *
+ * @param server_address host:port of the Digital Twin server
+ * @return channel to pass to the DigitalTwinClient constructor
+ */
+std::shared_ptr<::grpc::Channel>
+CreateDigitalTwinChannel(const std::string &server_address);
 
 /**
  * Digital Twin Client Class
@@ -329,6 +359,13 @@ public:
   struct CIRBatchAllocation {
     dt_service::TransportMode mode = dt_service::LOCAL_IPC;
 
+    // True when the server placed these result buffers in host-resident
+    // memory, which it may do only when the allocation asked for it
+    // (allow_host_resident_results) and the transport is the remote one
+    // with the gRPC sender. They are slower to write and slower to read
+    // than device-resident buffers.
+    bool host_resident = false;
+
     // LOCAL_IPC fields: IPC handles for the entire contiguous buffers
     std::string values_ipc_handle;
     std::string delays_ipc_handle;
@@ -337,6 +374,15 @@ public:
 
     // Server-side allocation key (for pull-based transfer)
     std::string allocation_key;
+
+#ifdef HAVE_CUDA
+    // Cached LOCAL_IPC mappings, opened once per buffer type on first
+    // FetchBuffer (CUDA forbids opening the same IPC handle twice in one
+    // process).  Closed by DeallocateCIRResultsMemory or, as a safety net,
+    // by ScopedBuffer RAII when the allocation is destroyed.  Mapping reuse
+    // also makes repeated to_numpy/gpu_view calls cheap.
+    std::map<std::string, ScopedBuffer> ipc_mappings;
+#endif
 
     // Lazily-allocated local receive buffers (populated by FetchBuffer)
     void *local_values_ptr = nullptr;
@@ -386,6 +432,23 @@ public:
     int64_t total_delays_bytes{};
     int64_t total_angles_of_departure_bytes{};
     int64_t total_angles_of_arrival_bytes{};
+
+    [[nodiscard]] bool ValidateAnglesAllocation() const {
+      const bool departure = total_angles_of_departure_bytes > 0;
+      const bool arrival = total_angles_of_arrival_bytes > 0;
+      if (departure != arrival) {
+        throw std::runtime_error(
+            "Invalid CIR result: partial/asymmetric angle allocation");
+      }
+      return departure;
+    }
+
+    void RequireCIRAngles() const {
+      if (!ValidateAnglesAllocation()) {
+        throw std::runtime_error(
+            "CIR angles are unavailable for this allocation");
+      }
+    }
 
     // Allocation config (echoed back for reference)
     int num_time_steps{};
@@ -437,6 +500,14 @@ public:
    * @param num_time_steps Number of time steps to allocate
    * @param is_full_antenna_pair true for full antenna pairs, false for single
    * @param allocation Output: Batch allocation with metadata
+   * @param allow_host_resident_results false (default) keeps the results in
+   *        device memory and the call is refused when the reservation does
+   *        not fit; true lets the server place them in host-resident memory
+   *        instead, so the call completes, at the cost of write and read
+   *        bandwidth. Honoured only by the remote transport with the gRPC
+   *        sender; ignored on the local memory-handle transport and on the
+   *        UCX sender, and the reply says so. The outcome is
+   *        allocation.host_resident.
    * @return true if successful
    *
    * Example usage (broadcast - same config for 10 time steps):
@@ -444,14 +515,15 @@ public:
    *   client.AllocateCIRResultsMemory(
    *       {0, 1},                    // RU indices
    *       {{0, 1, 2}, {0, 1, 2}},    // UE indices per RU
-   *       true, alloc, 10);          // is_full_antenna_pair, alloc,
-   * num_time_steps
+   *       true, true, alloc, 10);    // write_cir_angles, is_full_antenna_pair,
+   *                                  // alloc, num_time_steps
    */
   bool AllocateCIRResultsMemory(
       const std::vector<int> &ru_indices,
       const std::vector<std::vector<int>> &ue_indices_per_ru,
-      bool is_full_antenna_pair, CIRBatchAllocation &allocation,
-      int num_time_steps = 1);
+      bool write_cir_angles, bool is_full_antenna_pair,
+      CIRBatchAllocation &allocation, int num_time_steps = 1,
+      bool allow_host_resident_results = false);
 
   /**
    * Allocate GPU memory for CIR results as a batch allocation (per-time-step
@@ -464,6 +536,14 @@ public:
    * [num_time_steps][num_rus][num_ues]
    * @param is_full_antenna_pair true for full antenna pairs, false for single
    * @param allocation Output: Batch allocation with metadata
+   * @param allow_host_resident_results false (default) keeps the results in
+   *        device memory and the call is refused when the reservation does
+   *        not fit; true lets the server place them in host-resident memory
+   *        instead, so the call completes, at the cost of write and read
+   *        bandwidth. Honoured only by the remote transport with the gRPC
+   *        sender; ignored on the local memory-handle transport and on the
+   *        UCX sender, and the reply says so. The outcome is
+   *        allocation.host_resident.
    * @return true if successful
    *
    * Example usage (3 time steps with different configs):
@@ -471,12 +551,13 @@ public:
    *   client.AllocateCIRResultsMemory(
    *       {{0, 1}, {0}, {0, 1, 2}},  // Different RUs per time step
    *       {{{0,1,2}, {0,1}}, {{0,1,2,3}}, {{0}, {0,1}, {0}}},  // Different UEs
-   * per RU per ts true, alloc);
+   * per RU per ts true, true, alloc);
    */
   bool AllocateCIRResultsMemory(
       const std::vector<std::vector<int>> &ru_indices_per_ts,
       const std::vector<std::vector<std::vector<int>>> &ue_indices_per_ts,
-      bool is_full_antenna_pair, CIRBatchAllocation &allocation);
+      bool write_cir_angles, bool is_full_antenna_pair,
+      CIRBatchAllocation &allocation, bool allow_host_resident_results = false);
 
   /**
    * Deallocate GPU memory for CIR batch allocation

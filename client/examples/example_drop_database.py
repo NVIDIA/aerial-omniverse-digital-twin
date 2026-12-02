@@ -12,19 +12,19 @@ number of objects that would be deleted. Add --execute after reviewing it.
 Quick start (REST catalog + S3-compatible storage):
 
     # Dry run: preview cleanup for database "default"
-    AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \\
+    AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \\
         python3 example_drop_database.py \\
             --catalog-uri http://localhost:19120/iceberg \\
             default
 
     # Delete S3 data, then drop catalog tables and the database
-    AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \\
+    AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \\
         python3 example_drop_database.py \\
             --catalog-uri http://localhost:19120/iceberg \\
             default --execute
 
     # Non-interactive execution for automation
-    AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \\
+    AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \\
         python3 example_drop_database.py \\
             --catalog-uri http://localhost:19120/iceberg \\
             default --execute --yes
@@ -52,13 +52,13 @@ Drop Simulation Result Database
 Drop an Iceberg database and delete its database folder from S3.
 
 REST catalog dry-run preview:
-  AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \\
+  AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \\
       python3 example_drop_database.py \\
           --catalog-uri http://localhost:19120/iceberg \\
           default
 
 REST catalog execution after review:
-  AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \\
+  AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \\
       python3 example_drop_database.py \\
           --catalog-uri http://localhost:19120/iceberg \\
           default --execute

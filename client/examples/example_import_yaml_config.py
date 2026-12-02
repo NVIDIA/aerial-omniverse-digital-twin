@@ -21,11 +21,18 @@ if not logging.getLogger().hasHandlers():
     logging.basicConfig(level=logging.INFO)
 
 try:
-    from _config import (
-        SimConfig,
-        DiffusionModel,
-        AntennaElement,
-    )
+    try:
+        from aodt_client.config import (  # installed package (pip / cmake --install)
+            SimConfig,
+            DiffusionModel,
+            AntennaElement,
+        )
+    except ImportError:
+        from _config import (  # development build via PYTHONPATH
+            SimConfig,
+            DiffusionModel,
+            AntennaElement,
+        )
 except ImportError as e:
     logging.error(f"Import error: {e}")
     logging.error(
@@ -86,9 +93,6 @@ def update_sim_config_from_yaml(sim_config_file: Path, new_sim_config_path: Path
     for ru_id in config.get_ru_ids():
         config.get_ru(ru_id).set_radiated_power(43.0)
         config.get_ru(ru_id).set_frequency(new_freq)
-    
-    for du_id in config.get_du_ids():
-        config.get_du(du_id).set_frequency(new_freq)
 
     for panel_id in config.get_panel_ids():
         config.get_panel(panel_id).set_frequency(new_freq)

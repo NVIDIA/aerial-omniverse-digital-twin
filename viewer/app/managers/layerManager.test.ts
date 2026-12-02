@@ -22,12 +22,6 @@ vi.mock("@/components/layers/RadioUnitLayer", () => ({
   },
 }));
 
-vi.mock("@/components/layers/DistributedUnitLayer", () => ({
-  distributedUnitLayer: {
-    clear: vi.fn(),
-  },
-}));
-
 vi.mock("@/components/layers/ScattererLayer", () => ({
   scattererLayer: {
     clear: vi.fn(),
@@ -76,7 +70,6 @@ describe("LayerManager", () => {
     it("should have all layer references", () => {
       expect(manager.raypathLayer).toBeDefined();
       expect(manager.radioUnitLayer).toBeDefined();
-      expect(manager.distributedUnitLayer).toBeDefined();
       expect(manager.scattererLayer).toBeDefined();
       expect(manager.userEquipmentLayer).toBeDefined();
       expect(manager.spawnZoneLayer).toBeDefined();
@@ -100,9 +93,9 @@ describe("LayerManager", () => {
 
     it("should handle null viewer gracefully", async () => {
       const { useViewerStore } = await import("@/store/viewerStore");
-      useViewerStore.getState.mockReturnValueOnce({
+      vi.mocked(useViewerStore.getState).mockReturnValueOnce({
         cesiumViewer: null,
-      });
+      } as any);
 
       expect(() => manager.clearAll()).not.toThrow();
     });
@@ -110,13 +103,13 @@ describe("LayerManager", () => {
     it("should not clear when viewer is destroyed", async () => {
       const { useViewerStore } = await import("@/store/viewerStore");
       const { raypathLayer } = await import("@/components/layers/RaypathLayer");
-      useViewerStore.getState.mockReturnValueOnce({
+      vi.mocked(useViewerStore.getState).mockReturnValueOnce({
         cesiumViewer: {
           isDestroyed: vi.fn(() => true),
           entities: { values: [], removeAll: vi.fn() },
           scene: { requestRender: vi.fn() },
         },
-      });
+      } as any);
       manager.clearAll();
       expect(raypathLayer.clear).not.toHaveBeenCalled();
     });
@@ -124,7 +117,7 @@ describe("LayerManager", () => {
     it("should handle isDestroyed throwing", async () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const { useViewerStore } = await import("@/store/viewerStore");
-      useViewerStore.getState.mockReturnValueOnce({
+      vi.mocked(useViewerStore.getState).mockReturnValueOnce({
         cesiumViewer: {
           isDestroyed: vi.fn(() => {
             throw new Error("destroy check failed");
@@ -132,7 +125,7 @@ describe("LayerManager", () => {
           entities: { values: [], removeAll: vi.fn() },
           scene: { requestRender: vi.fn() },
         },
-      });
+      } as any);
       expect(() => manager.clearAll()).not.toThrow();
       expect(warn).toHaveBeenCalled();
       warn.mockRestore();
@@ -141,13 +134,13 @@ describe("LayerManager", () => {
     it("should call entities.removeAll when remainingCount > 0", async () => {
       const removeAll = vi.fn();
       const { useViewerStore } = await import("@/store/viewerStore");
-      useViewerStore.getState.mockReturnValueOnce({
+      vi.mocked(useViewerStore.getState).mockReturnValueOnce({
         cesiumViewer: {
           isDestroyed: vi.fn(() => false),
           entities: { values: [1, 2, 3], removeAll },
           scene: { requestRender: vi.fn() },
         },
-      });
+      } as any);
       manager.clearAll();
       expect(removeAll).toHaveBeenCalled();
     });
@@ -155,7 +148,7 @@ describe("LayerManager", () => {
     it("should handle scene.requestRender throwing", async () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const { useViewerStore } = await import("@/store/viewerStore");
-      useViewerStore.getState.mockReturnValueOnce({
+      vi.mocked(useViewerStore.getState).mockReturnValueOnce({
         cesiumViewer: {
           isDestroyed: vi.fn(() => false),
           entities: { values: [], removeAll: vi.fn() },
@@ -165,7 +158,7 @@ describe("LayerManager", () => {
             }),
           },
         },
-      });
+      } as any);
       expect(() => manager.clearAll()).not.toThrow();
       expect(warn).toHaveBeenCalled();
       warn.mockRestore();

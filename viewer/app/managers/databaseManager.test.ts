@@ -8,17 +8,11 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { DatabaseManager } from "./databaseManager";
-import { minioClient } from "@/services/database";
+import { s3Client } from "@/services/database";
 
 // Mock dependencies
 vi.mock("./radioUnitManager", () => ({
   radioUnitManager: {
-    load: vi.fn(),
-  },
-}));
-
-vi.mock("./distributedUnitManager", () => ({
-  distributedUnitManager: {
     load: vi.fn(),
   },
 }));
@@ -39,9 +33,6 @@ vi.mock("./raypathManager", () => ({
   raypathManager: {
     load: vi.fn(async () => 1),
     clear: vi.fn(),
-    getAll: vi.fn(() => []),
-    setAll: vi.fn(),
-    isBaselineLoadCurrent: vi.fn(() => true),
   },
 }));
 
@@ -65,7 +56,7 @@ vi.mock("./scenarioManager", () => ({
 }));
 
 vi.mock("@/services/database", () => ({
-  minioClient: {
+  s3Client: {
     isConnected: vi.fn(() => false),
     getCurrentDatabase: vi.fn(() => ""),
   },
@@ -78,12 +69,13 @@ vi.mock("@/store/viewerStore", () => ({
   useViewerStore: {
     getState: vi.fn(() => ({
       cesiumViewer: { test: "viewer" },
-      dataSourceType: "minio",
+      dataSourceType: "s3",
       setYmlTimeData: mockSetYmlTimeData,
       triggerTimelineRefresh: mockTriggerTimelineRefresh,
       scenarioParams: {
         maxVisibleRayPaths: 500,
         raysSparsity: 1,
+        rayDisplayPercent: 40,
       },
     })),
   },
@@ -99,10 +91,10 @@ describe("DatabaseManager", () => {
 
   describe("setDatabase", () => {
     it("should set the database", () => {
-      vi.mocked(minioClient.isConnected).mockReturnValue(true);
+      vi.mocked(s3Client.isConnected).mockReturnValue(true);
       manager.setDatabase("test_db");
       expect(manager.isReady()).toBe(true);
-      vi.mocked(minioClient.isConnected).mockReturnValue(false);
+      vi.mocked(s3Client.isConnected).mockReturnValue(false);
     });
   });
 
@@ -111,11 +103,11 @@ describe("DatabaseManager", () => {
       expect(manager.isReady()).toBe(false);
     });
 
-    it("should return true when viewer is set and MinIO is connected", () => {
+    it("should return true when viewer is set and S3 is connected", () => {
       manager.setDatabase("test_db");
-      vi.mocked(minioClient.isConnected).mockReturnValue(true);
+      vi.mocked(s3Client.isConnected).mockReturnValue(true);
       expect(manager.isReady()).toBe(true);
-      vi.mocked(minioClient.isConnected).mockReturnValue(false);
+      vi.mocked(s3Client.isConnected).mockReturnValue(false);
     });
   });
 
@@ -132,7 +124,7 @@ describe("DatabaseManager", () => {
   describe("load methods", () => {
     beforeEach(() => {
       manager.setDatabase("test_db");
-      vi.mocked(minioClient.isConnected).mockReturnValue(true);
+      vi.mocked(s3Client.isConnected).mockReturnValue(true);
     });
 
     it("should load raypaths", async () => {
@@ -140,7 +132,10 @@ describe("DatabaseManager", () => {
 
       await manager.loadRaypaths();
 
-      expect(raypathManager.load).toHaveBeenCalledWith("test_db");
+      expect(raypathManager.load).toHaveBeenCalledWith("test_db", 40, {
+        raysSparsity: 1,
+        maxVisibleRayPaths: 500,
+      });
     });
 
     it("should load scenario", async () => {
@@ -157,15 +152,6 @@ describe("DatabaseManager", () => {
       await manager.loadRadioUnits();
 
       expect(radioUnitManager.load).toHaveBeenCalledWith("test_db");
-    });
-
-    it("should load distributed units", async () => {
-      const { distributedUnitManager } =
-        await import("./distributedUnitManager");
-
-      await manager.loadDistributedUnits();
-
-      expect(distributedUnitManager.load).toHaveBeenCalledWith("test_db");
     });
 
     it("should load scatterers", async () => {
@@ -196,14 +182,12 @@ describe("DatabaseManager", () => {
   describe("loadAll", () => {
     it("should load all managers in sequence", async () => {
       manager.setDatabase("test_db");
-      vi.mocked(minioClient.isConnected).mockReturnValue(true);
-      vi.mocked(minioClient.getCurrentDatabase).mockReturnValue("test_db");
+      vi.mocked(s3Client.isConnected).mockReturnValue(true);
+      vi.mocked(s3Client.getCurrentDatabase).mockReturnValue("test_db");
 
       const { scenarioManager } = await import("./scenarioManager");
       const { panelManager } = await import("./panelManager");
       const { radioUnitManager } = await import("./radioUnitManager");
-      const { distributedUnitManager } =
-        await import("./distributedUnitManager");
       const { scattererManager } = await import("./scattererManager");
       const { userEquipmentManager } = await import("./userEquipmentManager");
       const { raypathManager } = await import("./raypathManager");
@@ -213,15 +197,35 @@ describe("DatabaseManager", () => {
       expect(scenarioManager.load).toHaveBeenCalledWith("test_db");
       expect(panelManager.load).toHaveBeenCalledWith("test_db");
       expect(radioUnitManager.load).toHaveBeenCalledWith("test_db");
-      expect(distributedUnitManager.load).toHaveBeenCalledWith("test_db");
       expect(scattererManager.load).toHaveBeenCalledWith("test_db");
       expect(userEquipmentManager.load).toHaveBeenCalledWith("test_db");
-      expect(raypathManager.load).toHaveBeenCalledWith("test_db");
+      expect(raypathManager.load).toHaveBeenCalledWith("test_db", 40, {
+        raysSparsity: 1,
+        maxVisibleRayPaths: 500,
+      });
+      expect(
+        vi.mocked(scenarioManager.load).mock.invocationCallOrder[0],
+      ).toBeLessThan(vi.mocked(panelManager.load).mock.invocationCallOrder[0]);
+      expect(
+        vi.mocked(panelManager.load).mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        vi.mocked(radioUnitManager.load).mock.invocationCallOrder[0],
+      );
+      expect(
+        vi.mocked(radioUnitManager.load).mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        vi.mocked(scattererManager.load).mock.invocationCallOrder[0],
+      );
+      expect(
+        vi.mocked(scattererManager.load).mock.invocationCallOrder[0],
+      ).toBeLessThan(
+        vi.mocked(userEquipmentManager.load).mock.invocationCallOrder[0],
+      );
     });
 
     it("should refresh the timeline before starting raypath load", async () => {
       manager.setDatabase("test_db");
-      vi.mocked(minioClient.isConnected).mockReturnValue(true);
+      vi.mocked(s3Client.isConnected).mockReturnValue(true);
       mockTriggerTimelineRefresh.mockClear();
 
       const { raypathManager } = await import("./raypathManager");
@@ -231,6 +235,7 @@ describe("DatabaseManager", () => {
       });
       vi.mocked(raypathManager.load).mockImplementation(async () => {
         order.push("rays");
+        return 1;
       });
 
       await manager.loadAll();
@@ -243,10 +248,10 @@ describe("DatabaseManager", () => {
 
     it("should retry on failure", async () => {
       manager.setDatabase("test_db");
-      vi.mocked(minioClient.isConnected).mockReturnValue(true);
+      vi.mocked(s3Client.isConnected).mockReturnValue(true);
 
       const { scenarioManager } = await import("./scenarioManager");
-      scenarioManager.load
+      vi.mocked(scenarioManager.load)
         .mockRejectedValueOnce(new Error("Network error"))
         .mockResolvedValueOnce(undefined);
 

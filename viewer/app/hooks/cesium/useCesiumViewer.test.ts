@@ -5,15 +5,15 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const minioMocks = vi.hoisted(() => ({
-  createMinioProxyResource: vi.fn(() => ({ proxied: true })),
-  readMinioProxyCredentialsFromStorage: vi.fn(),
-  readMinioProxySettingsFromStorage: vi.fn(),
-  shouldProxyTileUrlToMinio: vi.fn(),
+const s3Mocks = vi.hoisted(() => ({
+  createS3ProxyResource: vi.fn(() => ({ proxied: true })),
+  readS3ProxyCredentialsFromStorage: vi.fn(),
+  readS3ProxySettingsFromStorage: vi.fn(),
+  shouldProxyTileUrlToS3: vi.fn(),
 }));
 
 vi.mock("@/constants/baseLayers", () => ({
-  DEFAULT_BASE_LAYER_ID: "sentinel2",
+  DEFAULT_BASE_LAYER_ID: "osm",
   getBaseLayerById: vi.fn(() => ({
     type: "url",
     url: "https://example.test/{z}/{x}/{y}.png",
@@ -34,42 +34,40 @@ vi.mock("@/store/viewerStore", () => ({
   },
 }));
 
-vi.mock("@/utils/minioProxyResource", () => ({
-  createMinioProxyResource: minioMocks.createMinioProxyResource,
-  readMinioProxyCredentialsFromStorage:
-    minioMocks.readMinioProxyCredentialsFromStorage,
-  readMinioProxySettingsFromStorage:
-    minioMocks.readMinioProxySettingsFromStorage,
-  shouldProxyTileUrlToMinio: minioMocks.shouldProxyTileUrlToMinio,
+vi.mock("@/utils/s3ProxyResource", () => ({
+  createS3ProxyResource: s3Mocks.createS3ProxyResource,
+  readS3ProxyCredentialsFromStorage: s3Mocks.readS3ProxyCredentialsFromStorage,
+  readS3ProxySettingsFromStorage: s3Mocks.readS3ProxySettingsFromStorage,
+  shouldProxyTileUrlToS3: s3Mocks.shouldProxyTileUrlToS3,
 }));
 
-describe("resolveMinioResourceForCesium", () => {
+describe("resolveS3ResourceForCesium", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it("returns a proxy resource for matching MinIO terrain URLs without credentials", async () => {
-    const terrainUrl = "http://minio:9000/aerial-data/scene/viz/terrain/";
+  it("returns a proxy resource for matching S3 terrain URLs without credentials", async () => {
+    const terrainUrl = "http://local-s3:9000/aerial-data/scene/viz/terrain/";
     const Cesium = {};
 
-    minioMocks.readMinioProxySettingsFromStorage.mockReturnValue({
+    s3Mocks.readS3ProxySettingsFromStorage.mockReturnValue({
       accessKey: "",
       secretKey: "",
-      s3Endpoint: "http://minio:9000",
+      s3Endpoint: "http://local-s3:9000",
     });
-    minioMocks.shouldProxyTileUrlToMinio.mockReturnValue(true);
+    s3Mocks.shouldProxyTileUrlToS3.mockReturnValue(true);
 
-    const { resolveMinioResourceForCesium } = await import("./useCesiumViewer");
+    const { resolveS3ResourceForCesium } = await import("./useCesiumViewer");
 
-    expect(resolveMinioResourceForCesium(Cesium, terrainUrl)).toEqual({
+    expect(resolveS3ResourceForCesium(Cesium, terrainUrl)).toEqual({
       proxied: true,
     });
-    expect(minioMocks.createMinioProxyResource).toHaveBeenCalledWith(
+    expect(s3Mocks.createS3ProxyResource).toHaveBeenCalledWith(
       Cesium,
       terrainUrl,
       "",
       "",
-      "http://minio:9000",
+      "http://local-s3:9000",
     );
   });
 });

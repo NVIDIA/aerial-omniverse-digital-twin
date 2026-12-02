@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 // AODT Simulation Config - High-Level Domain API (Design V3)
 // Simple, intuitive API for building simulation configurations
@@ -10,11 +12,11 @@
  * @brief Helper library for authoring AODT simulation configuration YAML files
  *
  * This library provides a simple, type-safe API for building AODT simulation
- * configurations. It uses domain objects (Panel, DU, RU, UE) instead of raw
+ * configurations. It uses domain objects (Panel, RU, UE) instead of raw
  * YAML attributes, making it easier to create correct configurations.
  *
  * Key features:
- * - Domain-oriented API (work with Panels, DUs, RUs, UEs)
+ * - Domain-oriented API (work with Panels, RUs, UEs)
  * - Smart defaults and validation
  * - Decoupled from YAML library (neutral AttributeValue layer)
  * - Both C++ and Python bindings available
@@ -31,9 +33,9 @@
  * Panel ruPanel = Panel::createPanel({AntennaElement::Isotropic}, 3600);
  * config.setDefaultPanelRU(ruPanel);
  *
- * DU du = Nodes::createDU(1, 3600);
- * du.setPosition(Position::cartesian(0, 0, 100));
- * config.addDU(du);
+ * RU ru = Nodes::createRU(1, 3600);
+ * ru.setPosition(Position::cartesian(0, 0, 1)); // metres
+ * config.addRU(ru);
  *
  * config.toYaml("output.yml");
  * @endcode

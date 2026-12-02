@@ -114,7 +114,7 @@ export const CesiumViewerComponent: React.FC<CesiumViewerProps> = ({
         >
           <div className="text-center">
             <h1 className="text-2xl font-semibold text-white">
-              Loading NVIDIA Aerial Digital Twin...
+              Loading NVIDIA Aerial Omniverse Digital Twin...
             </h1>
           </div>
         </div>
@@ -193,7 +193,7 @@ export const CesiumViewerComponent: React.FC<CesiumViewerProps> = ({
         >
           <div className="text-center">
             <h1 className="text-2xl font-semibold text-white">
-              Loading NVIDIA Aerial Digital Twin...
+              Loading NVIDIA Aerial Omniverse Digital Twin...
             </h1>
           </div>
         </div>

@@ -235,6 +235,12 @@ class UserEquipmentLayer {
       positions: pathPositions,
       width: new Cesium.ConstantProperty(1.0),
       material: Cesium.Color.fromCssColorString("#FF0087").withAlpha(0.6),
+      // UE positions are ground tracks. The rendered terrain is a decimated
+      // copy of the simulated ground, so a line at the stored heights dips
+      // under it and is hidden by the depth test; drape it on the terrain
+      // instead (terrain only, so indoor trails are not painted on roofs).
+      clampToGround: true,
+      classificationType: Cesium.ClassificationType.TERRAIN,
     });
     (pathEntity as any).isPickable = false;
   }
@@ -248,6 +254,37 @@ class UserEquipmentLayer {
   ): void {
     if (!this.viewer || !waypoints?.length || ueId !== this.selectedUEId)
       return;
+
+    // Authored route through the waypoints. The simulated route (when one is
+    // loaded) is drawn by the path entity; this line shows where the UE is
+    // meant to go, which is all the viewer knows after the waypoints change.
+    if (waypoints.length >= 2) {
+      const isGroundRoute = waypoints.every(
+        (wp) => Math.abs(wp.position.cartographic.height) < 1e-4,
+      );
+      const routeEntity = this.viewer.entities.getOrCreateEntity(
+        `ue-waypoint-route-${ueId}`,
+      );
+      routeEntity.polyline = new Cesium.PolylineGraphics({
+        positions: waypoints.map((wp) =>
+          Cesium.Cartesian3.fromRadians(
+            wp.position.cartographic.longitude,
+            wp.position.cartographic.latitude,
+            wp.position.terrainHeight + wp.position.cartographic.height,
+          ),
+        ),
+        width: new Cesium.ConstantProperty(2.0),
+        material: new Cesium.PolylineDashMaterialProperty({
+          color: Cesium.Color.ORANGE.withAlpha(0.9),
+          dashLength: 12.0,
+        }),
+        // Ground routes are draped on the terrain like the simulated path;
+        // a 3D route keeps its altitude offsets.
+        clampToGround: isGroundRoute,
+        classificationType: Cesium.ClassificationType.TERRAIN,
+      });
+      (routeEntity as any).isPickable = false;
+    }
 
     for (const waypoint of waypoints.slice(1)) {
       const waypointEntity = this.viewer.entities.getOrCreateEntity(

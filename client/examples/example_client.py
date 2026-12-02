@@ -26,11 +26,13 @@ import argparse
 
 # Import the C++ client bindings
 try:
-    import dt_client
-    from dt_client import SlotIndex, TimeStepIndex
+    import aodt_client
+    from aodt_client import SlotIndex, TimeStepIndex
 except ImportError:
-    print("Error: dt_client module not found. Make sure the Python bindings are built and installed.")
-    print("Build with: cd build && make && make install")
+    print("Error: aodt_client module not found. Make sure the Python bindings are built and installed.")
+    print("Install with: pip install aodt_client")
+    print("Or, from client/, build and install: cmake --build build && sudo cmake --install build")
+    print("Or, from client/, build and skip the install: cmake --build build && export PYTHONPATH=build/:build/config/")
     sys.exit(1)
 
 from example_client_yaml_config import gen_example_yaml_string, S3Args, IcebergArgs
@@ -57,7 +59,7 @@ def main(args: argparse.Namespace):
     print(f"Connecting to Digital Twin server at {server_address}")
 
     # Create client
-    client = dt_client.DigitalTwinClient(server_address)
+    client = aodt_client.DigitalTwinClient(server_address)
 
     # Start streaming server logs to a local file (non-blocking)
     client.start_server_log_streaming("dt_server.log", "INFO")
@@ -92,6 +94,7 @@ def main(args: argparse.Namespace):
                 s3_provider=args.s3_provider,
                 s3_access_key=args.s3_access_key,
                 s3_secret_key=args.s3_secret_key,
+                s3_region=args.s3_region,
             ),
             iceberg=IcebergArgs(
                 iceberg_catalog_type=args.iceberg_catalog_type,
@@ -207,8 +210,12 @@ def main(args: argparse.Namespace):
     try:
         # Step 1: Allocate GPU memory for CIR
         print("\nStep 1: Allocating GPU memory for CIR...")
+        write_cir_angles = True
         cir_allocation = client.allocate_cirs_memory(
-            ru_indices, ue_indices_per_ru, is_full_antenna_pair
+            ru_indices,
+            ue_indices_per_ru,
+            write_cir_angles=write_cir_angles,
+            is_full_antenna_pair=is_full_antenna_pair,
         )
 
         print(f"✅ Allocated CIR memory for {cir_allocation.num_time_steps} time step(s)")
@@ -295,27 +302,28 @@ if __name__ == "__main__":
     default_yaml = str(Path(__file__).parent.parent / "tests" / "assets" / "TC_2RU_4UE_4T4R_1sym.yml")
     parser.add_argument("--yaml_file", type=str, default=default_yaml, help="YAML file path")
 
-    parser.add_argument("--s3_endpoint", type=str, default="", help="S3 endpoint URL. Required for MinIO; leave empty for AWS.")
+    parser.add_argument("--s3_endpoint", type=str, default="", help="S3 endpoint URL. Required for s3compatible; leave empty for AWS.")
     parser.add_argument("--s3_bucket", type=str, default="aerial-data", help="S3 bucket name")
-    parser.add_argument("--s3_provider", type=str, default=None, choices=["minio", "aws"], help="S3 provider. Defaults to 'minio' if --s3_endpoint is set, otherwise 'aws'.")
-    parser.add_argument("--s3_access_key", type=str, default="", help="S3 access key (MinIO only)")
-    parser.add_argument("--s3_secret_key", type=str, default="", help="S3 secret key (MinIO only)")
+    parser.add_argument("--s3_provider", type=str, default=None, choices=["s3compatible", "aws"], help="S3 provider. Defaults to 's3compatible' if --s3_endpoint is set, otherwise 'aws'.")
+    parser.add_argument("--s3_access_key", type=str, default="", help="S3 access key (s3compatible only)")
+    parser.add_argument("--s3_secret_key", type=str, default="", help="S3 secret key (s3compatible only)")
+    parser.add_argument("--s3_region", type=str, default="us-east-1", help="AWS region for S3 and, with --iceberg_catalog_type glue, the Glue Data Catalog region the database is created in")
     parser.add_argument("--iceberg_uri", type=str, default="http://nessie:19120/iceberg", help="Iceberg catalog URI. Needs to be running and reachable.")
     parser.add_argument("--iceberg_catalog_type", type=str, default="rest", choices=["sql", "rest", "glue"], help="Iceberg catalog type")
     args = parser.parse_args()
 
-    # Auto-detect provider: minio if an endpoint is given, aws otherwise
+    # Auto-detect provider: s3compatible if an endpoint is given, aws otherwise
     if args.s3_provider is None:
-        args.s3_provider = "minio" if args.s3_endpoint else "aws"
+        args.s3_provider = "s3compatible" if args.s3_endpoint else "aws"
 
-    # Apply MinIO credential defaults when not explicitly provided
-    if args.s3_provider == "minio":
+    # Apply local S3 credential defaults when not explicitly provided
+    if args.s3_provider == "s3compatible":
         if not args.s3_endpoint:
-            args.s3_endpoint = "http://minio:9000"
+            args.s3_endpoint = "http://local-s3:9000"
         if not args.s3_access_key:
-            args.s3_access_key = "minioadmin"
+            args.s3_access_key = "aodtadmin"
         if not args.s3_secret_key:
-            args.s3_secret_key = "minioadmin"
+            args.s3_secret_key = "aodtadmin"
 
     sys.exit(main(args))
 

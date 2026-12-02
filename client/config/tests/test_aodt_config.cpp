@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "aodt_config.hpp"
 #include <cassert>
@@ -65,22 +67,40 @@ void testPanel() {
   std::cout << "  ✓ Panel passed" << std::endl;
 }
 
-void testDU() {
-  std::cout << "Testing DU..." << std::endl;
+void testRUWaveform() {
+  std::cout << "Testing RU FFT/SCS..." << std::endl;
 
-  DU du(1, 3600, 30.0); // duId, frequency
-  assert(du.id() == 1);
-  assert(du.frequency() == 3600);
-  assert(!du.position().has_value());
+  RU ru = Nodes::createRU(1);
+  assert(ru.id() == 1);
+  assert(ru.fftSize() == 4096);
+  assert(ru.subcarrierSpacingKHz() == 30.0);
 
-  du.setPosition(Position::georef(35.66, 139.74));
-  assert(du.position().has_value());
-  assert(du.position()->isGeoref());
+  ru.setFFTSize(2048);
+  ru.setSubcarrierSpacing(15.0);
+  assert(ru.fftSize() == 2048);
+  assert(ru.subcarrierSpacingKHz() == 15.0);
 
-  auto attrs = du.toAttributeMap();
-  assert(!attrs.empty());
+  bool caught = false;
+  try {
+    ru.setFFTSize(0);
+  } catch (const std::invalid_argument &) {
+    caught = true;
+  }
+  assert(caught);
 
-  std::cout << "  ✓ DU passed" << std::endl;
+  caught = false;
+  try {
+    ru.setSubcarrierSpacing(-1.0);
+  } catch (const std::invalid_argument &) {
+    caught = true;
+  }
+  assert(caught);
+
+  auto attrs = ru.toAttributeMap();
+  assert(attrs.count("aerial_gnb_fft_size") == 1);
+  assert(attrs.count("aerial_gnb_subcarrier_spacing") == 1);
+
+  std::cout << "  ✓ RU FFT/SCS passed" << std::endl;
 }
 
 void testRU() {
@@ -132,6 +152,25 @@ void testSimConfig() {
   config.setSeed(100);
   config.addTableToDb(DBTable::CIRS);
 
+  config.setSimulationID("test_dt_db");
+  S3Config s3;
+  s3.bucket = "aerial-data";
+  s3.provider = "s3compatible";
+  s3.endpointUrl = "http://localhost:9002";
+  config.setS3Config(s3);
+
+  SimConfig emptyOptIn(defaultSceneUrl, SimMode::EM);
+  emptyOptIn.setSimulationID("test_dt_db");
+  emptyOptIn.setS3Config(s3);
+  std::string emptyYaml = emptyOptIn.toYamlString();
+  assert(emptyYaml.find("opt_in_tables:") != std::string::npos);
+  assert(emptyYaml.find("- cirs") == std::string::npos);
+
+  emptyOptIn.addTableToDb(DBTable::CIRS);
+  emptyOptIn.clearOptInTables();
+  std::string clearedYaml = emptyOptIn.toYamlString();
+  assert(clearedYaml.find("- cirs") == std::string::npos);
+
   // Create panels (not automatically added)
   Panel panel1 = Panel::createPanel({AntennaElement::Isotropic}, 3600);
   Panel panel2 = Panel::createPanel({AntennaElement::Isotropic}, 3600);
@@ -140,13 +179,8 @@ void testSimConfig() {
   config.setDefaultPanelUE(panel1);
   config.setDefaultPanelRU(panel2);
 
-  // Create DU via Nodes, configure, then add
-  DU du = Nodes::createDU(1, 3600.0, defaultSubcarrierSpacing);
-  du.setPosition(Position::cartesian(0, 0, 100));
-  config.addDU(du);
-
   // Create RU via Nodes, configure, then add
-  RU ru = Nodes::createRU(1, 3600.0, defaultRadiatedPowerDbmRU, du.id());
+  RU ru = Nodes::createRU(1, 3600.0, defaultRadiatedPowerDbmRU);
   ru.setPosition(Position::georef(35.66, 139.74));
   ru.setHeight(10.0);
   config.addRU(ru);
@@ -158,14 +192,23 @@ void testSimConfig() {
 
   // Generate YAML
   std::string yaml = config.toYamlString();
+  const std::string retiredScenarioKey = std::string{"sim_"} + "is_full";
   assert(!yaml.empty());
   assert(yaml.find("db:") != std::string::npos);
   assert(yaml.find("sim:") != std::string::npos);
   assert(yaml.find("Scenario:") != std::string::npos);
   assert(yaml.find("Panels:") != std::string::npos);
-  assert(yaml.find("DUs:") != std::string::npos);
   assert(yaml.find("RUs:") != std::string::npos);
+  assert(yaml.find("aerial_gnb_fft_size") != std::string::npos);
   assert(yaml.find("UEs:") != std::string::npos);
+  assert(yaml.find(retiredScenarioKey) == std::string::npos);
+  assert(yaml.find("sim_simulation_mode: 0") != std::string::npos);
+
+  config.setTimeline(std::nullopt, std::nullopt, 10, 1);
+  std::string slotYaml = config.toYamlString();
+  assert(slotYaml.find(retiredScenarioKey) == std::string::npos);
+  assert(slotYaml.find("sim_simulation_mode: 1") != std::string::npos);
+  assert(slotYaml.find("sim_slots_per_batch: 10") != std::string::npos);
 
   std::cout << "  ✓ SimConfig passed" << std::endl;
 }
@@ -218,7 +261,7 @@ int main() {
     testAttributeValue();
     testPosition();
     testPanel();
-    testDU();
+    testRUWaveform();
     testRU();
     testUE();
     testSimConfig();

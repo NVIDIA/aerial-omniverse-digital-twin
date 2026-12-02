@@ -19,7 +19,7 @@ by the simulation client.
 measurements.
 - `CFR`: Channel Frequency Response, the channel data used for beamforming.
 - `Iceberg/Parquet`: exported simulation data tables, usually stored through
-the configured S3/MinIO backend.
+the configured S3 backend.
 - `codebook`: calibrated RU beam weights exported as `RU_*_codebook.csv` when
 beam training is enabled.
 
@@ -52,7 +52,7 @@ beamforming behavior, not steps required to run this workflow.
 This example assumes you already have the AODT repository and client environment
 set up. Start with the repository overview in
 [`README.md`](../../../README.md); use
-[`container/README.md`](../../../container/README.md) for the prebuilt container
+[`container/README.md`](../../container/README.md) for the prebuilt container
 path or [`client/README.md`](../../README.md) for manual client setup.
 
 Runtime Python imports used by this example:
@@ -71,7 +71,8 @@ pip install numpy duckdb pyiceberg PyYAML matplotlib
 ```
 
 Commands below start from the repository root and then `cd client`, because the
-example imports are rooted under the client package.
+example imports are rooted under the client package. The beamforming scripts run
+as modules (`python3 -m`) so that `client/` is on the import path.
 
 ## Prerequisite
 
@@ -84,7 +85,7 @@ Before running the beamforming commands, make sure you have:
 - the repository checked out and the client runtime available;
 - a running Digital Twin server address for simulations, used as
 `--server_address <dt_server_address>`;
-- S3/MinIO access to the bucket that holds simulation and calibration artifacts;
+- S3 access to the bucket that holds simulation and calibration artifacts;
 - Iceberg/Parquet channel data from the upstream simulation;
 - the upstream calibration YAML, used by the fetch helper as
 `--cal-yaml path/to/calibration.yml`;
@@ -157,7 +158,7 @@ upstream calibration input YAML:
 ```bash
 cd client
 
-python3 examples/beamforming/helpers/s3_io/fetch_calibrated_beamforming_artifacts.py \
+python3 -m examples.beamforming.helpers.s3_io.fetch_calibrated_beamforming_artifacts \
   --cal-yaml path/to/calibration.yml \
   --output-dir path/to/beamforming_outputs
 ```
@@ -220,7 +221,7 @@ After the prepared YAML and optional codebook are available locally, run:
 ```bash
 cd client
 
-python3 examples/beamforming/pipeline.py \
+python3 -m examples.beamforming.pipeline \
   --sim-yaml path/to/sim_config_calibrated.yml \
   --output-folder path/to/beamforming_outputs
 ```
@@ -240,7 +241,7 @@ opening a display:
 ```bash
 cd client
 
-MPLBACKEND=Agg python3 examples/beamforming/helpers/plot/plot_beam_power_timeseries.py \
+MPLBACKEND=Agg python3 -m examples.beamforming.helpers.plot.plot_beam_power_timeseries \
   --input-json path/to/beamforming_outputs/beamformed_rsrp.json \
   --output-dir path/to/beamforming_outputs/beam_power_plots \
   --measurements-beams-dir path/to/beamforming_outputs

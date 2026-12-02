@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #pragma once
 #include <iostream>
@@ -8,7 +10,7 @@
 class Logger {
 public:
   enum Level { kINFO, kDEBUG, kWARNING, kERROR };
-  Logger(Level level) : level_(level) {}
+  explicit Logger(Level level) : level_(level) {}
   ~Logger() {
     if (level_ == kERROR)
       std::cerr << ss_.str() << std::endl;

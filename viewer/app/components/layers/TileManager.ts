@@ -8,10 +8,10 @@ import { useViewerStore, loadCameraState } from "../../store/viewerStore";
 import type { TilesetConfig } from "../../store/viewerStore";
 import { VERTICAL_DATUM_OFFSET } from "../../constants/cesium";
 import {
-  createMinioProxyResource,
-  readMinioProxySettingsFromStorage,
-  shouldProxyTileUrlToMinio,
-} from "@/utils/minioProxyResource";
+  createS3ProxyResource,
+  readS3ProxySettingsFromStorage,
+  shouldProxyTileUrlToS3,
+} from "@/utils/s3ProxyResource";
 
 declare global {
   interface Window {
@@ -30,6 +30,40 @@ const cancelledLoads = new Set<string>();
 const failedTilesets = new Set<string>();
 /** Incremented on unmount so in-flight loads from a previous mount skip adding to the scene. */
 let loadGeneration = 0;
+
+/** Read-only view of the tilesets currently added to the scene, keyed by id. */
+export function getLoadedTilesets(): ReadonlyMap<string, any> {
+  return loadedTilesets;
+}
+
+type TilesetLoadedListener = (id: string) => void;
+const tilesetLoadedListeners = new Set<TilesetLoadedListener>();
+
+/**
+ * Raised with the tileset id once a tileset has been added to the scene and
+ * is still enabled after its async load.
+ */
+export const tilesetLoaded = {
+  addEventListener(listener: TilesetLoadedListener): () => void {
+    tilesetLoadedListeners.add(listener);
+    return () => {
+      tilesetLoadedListeners.delete(listener);
+    };
+  },
+  removeEventListener(listener: TilesetLoadedListener): void {
+    tilesetLoadedListeners.delete(listener);
+  },
+};
+
+function raiseTilesetLoaded(id: string): void {
+  for (const listener of [...tilesetLoadedListeners]) {
+    try {
+      listener(id);
+    } catch (e) {
+      console.warn("[TileManager] tilesetLoaded listener failed:", e);
+    }
+  }
+}
 
 export const TileManager: React.FC = () => {
   const isProcessingRef = useRef(false);
@@ -310,9 +344,9 @@ export const TileManager: React.FC = () => {
       }
 
       if (typeof tilesetUrl === "string") {
-        const settings = readMinioProxySettingsFromStorage();
-        if (settings && shouldProxyTileUrlToMinio(tilesetUrl, settings)) {
-          tilesetUrl = createMinioProxyResource(
+        const settings = readS3ProxySettingsFromStorage();
+        if (settings && shouldProxyTileUrlToS3(tilesetUrl, settings)) {
+          tilesetUrl = createS3ProxyResource(
             Cesium,
             tilesetUrl,
             settings.accessKey,
@@ -440,6 +474,8 @@ export const TileManager: React.FC = () => {
         cesiumViewer.scene.requestRender();
         return;
       }
+
+      raiseTilesetLoaded(tilesetConfig.id);
 
       // Extract and store bounding region from the tileset
       let loadedBounds: any = null;

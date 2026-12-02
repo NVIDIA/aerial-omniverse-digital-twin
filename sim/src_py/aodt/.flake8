@@ -1,0 +1,10 @@
+[flake8]
+# 104, not 100: the SPDX copyright line of the licence header is 103 columns when the
+# years are a range ("2022-2024"), and flake8 cannot exempt a single line pattern.
+# pylint keeps 100 for code and exempts that line by regex (see its config).
+max-line-length = 104
+max-complexity = 10
+extend-ignore = E203
+exclude =
+    dt_server/service_pb2.py,
+    dt_server/service_pb2_grpc.py

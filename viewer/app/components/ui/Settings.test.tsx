@@ -6,7 +6,112 @@
 /**
  * Unit tests for Settings component functionality
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, waitFor, act } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Settings } from "./Settings";
+import { s3Client } from "~/services/database";
+
+const mockClient = vi.hoisted(() => ({
+  isConnected: vi.fn(() => false),
+  connect: vi.fn(async () => ({ success: true })),
+  disconnect: vi.fn(),
+  hasCatalog: vi.fn(() => true),
+  getNamespacesFromCatalog: vi.fn(async () => ["sim_a"]),
+  getDatabases: vi.fn(async () => [] as string[]),
+  getCurrentDatabase: vi.fn(() => ""),
+  setCurrentDatabase: vi.fn(),
+  fetchSimConfigYaml: vi.fn(async () => null),
+}));
+
+vi.mock("~/services/database", () => ({
+  s3Client: mockClient,
+  normalizeIcebergNamespace: (ns: string) => ns,
+  resolveAvailableNamespaceSelection: (dbs: string[], preferred: string) =>
+    dbs.includes(preferred) ? preferred : dbs[0],
+}));
+vi.mock("~/store/viewerStore", () => ({
+  useViewerStore: () => ({ triggerTimelineRefresh: vi.fn() }),
+  refreshGisTilesetsFromStorage: vi.fn(),
+}));
+vi.mock("~/managers/databaseManager", () => ({
+  databaseManager: { clearAll: vi.fn() },
+}));
+vi.mock("~/managers/radioUnitManager", () => ({
+  radioUnitManager: { clear: vi.fn() },
+}));
+vi.mock("~/managers/scattererManager", () => ({
+  scattererManager: { clear: vi.fn() },
+}));
+vi.mock("~/managers/userEquipmentManager", () => ({
+  userEquipmentManager: { clear: vi.fn() },
+}));
+vi.mock("~/managers/ymlConfigLoader", () => ({
+  YML_STORAGE_UPDATED_EVENT: "yml-storage-updated",
+  SIMULATION_LOADED_EVENT: "simulation-loaded",
+  applyAndLoadSimulation: vi.fn(),
+  fetchAvailableMaterials: vi.fn(),
+  normalizeS3Provider: (value: unknown) => {
+    if (typeof value !== "string") return undefined;
+    const lower = value.toLowerCase();
+    return lower === "aws" || lower === "s3compatible" ? lower : undefined;
+  },
+}));
+vi.mock("~/components/ui/tools/MeasureOffsetTool", () => ({
+  useGcpToolsEnabled: () => false,
+  setGcpToolsEnabled: vi.fn(),
+}));
+
+const SAVED_SETTINGS = {
+  catalogType: "rest",
+  glueRegion: "us-east-1",
+  catalogUri: "http://catalog:19120/iceberg/",
+  s3Endpoint: "http://local-s3:9000",
+  s3BucketName: "aodt-bucket",
+  s3Provider: "s3compatible",
+  accessKey: "AKIA",
+  secretKey: "secret",
+};
+
+describe("Settings tab connection behavior", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.clearAllMocks();
+    mockClient.isConnected.mockReturnValue(false);
+  });
+
+  it("does not connect to S3 when the tab is opened while disconnected", async () => {
+    localStorage.setItem("s3_settings", JSON.stringify(SAVED_SETTINGS));
+
+    render(<Settings />);
+    await act(async () => {});
+
+    expect(s3Client.connect).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Connect" })).toBeInTheDocument();
+  });
+
+  it("stays disconnected when the user disconnects, leaves the tab, and returns", async () => {
+    const user = userEvent.setup();
+    localStorage.setItem("s3_settings", JSON.stringify(SAVED_SETTINGS));
+
+    const { unmount } = render(<Settings />);
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    await waitFor(() => expect(s3Client.connect).toHaveBeenCalledTimes(1));
+    mockClient.isConnected.mockReturnValue(true);
+
+    await user.click(await screen.findByRole("button", { name: "Disconnect" }));
+    expect(s3Client.disconnect).toHaveBeenCalledTimes(1);
+    mockClient.isConnected.mockReturnValue(false);
+
+    // Switch to another tab (unmounts Settings) and come back.
+    unmount();
+    render(<Settings />);
+    await act(async () => {});
+
+    expect(s3Client.connect).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Connect" })).toBeInTheDocument();
+  });
+});
 
 describe("Settings Component Logic", () => {
   describe("Layer visibility toggle", () => {

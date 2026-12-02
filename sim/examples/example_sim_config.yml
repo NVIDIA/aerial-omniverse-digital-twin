@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+db:
+  scene_url: "omniverse://omniverse/plateau/example.usd"
+  db_author: "aerial-sim"
+  db_notes: "example simulation config"
+  reset: true
+  # "cfrs" is not written unless it is listed here: it is the most
+  # expensive result table to build and store.
+  opt_in_tables: ["cirs", "raypaths"]
+
+sim:
+  UEs:
+    default: "omniverse://omniverse/assets/example_ue.usda"
+    add:
+      - id: 1005
+        waypoints:
+          - [1000, 1000, 1000]
+      - id: 207
+        waypoints:
+          - [4000, 4000, 1000]
+          - [5000, 5000, 1000]
+          - [6000, 6000, 1000]  
+    update:
+      - ids: ["*"]
+        attributes:
+            "aerial:ue:radiated_power": 32.0
+    delete_ids: ["*"]
+  Scenario:
+    default: "omniverse://omniverse/scenario/example_scenario.usda"
+    update:
+      - attributes:
+          "sim:ue:height": 2.1
+          "sim:duration": 6.0
+          "sim:enable_wideband": true
+  RUs:
+    default: "omniverse://omniverse/assets/example_gnb.usda"
+    add:
+      - id: 2
+        position: [1000, 1000, 1000]
+    delete_ids: ["*"]
+  Panels:
+    default: "omniverse://omniverse/assets/example_panel.usda"
+    add:
+      - id: 1
+        position: [1000, 1000, 1000]
+    update:
+      - ids: [1]
+        attributes:
+          "aerial:panel:antenna_elements": [
+              "infinitesimal_dipole",
+              "infinitesimal_dipole",
+              "infinitesimal_dipole",
+              "infinitesimal_dipole"
+            ]
+          "aerial:panel:num_horizontal_elements": 2
+          "aerial:panel:num_vertical_elements": 2
+          "aerial:panel:dual_polarized": false
+      - ids: [2]
+        attributes:
+          "aerial:panel:antenna_elements": [
+              "isotropic",
+              "isotropic"
+            ]
+          "aerial:panel:num_horizontal_elements": 1
+          "aerial:panel:num_vertical_elements": 2
+          "aerial:panel:dual_polarized": true
+    delete_ids: ["*"]
+  Materials:
+    default: "omniverse://omniverse/assets/example_materials.usda"

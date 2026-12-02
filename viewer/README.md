@@ -1,4 +1,4 @@
-# NVIDIA Aerial Digital Twin Viewer
+# NVIDIA Aerial Omniverse Digital Twin Viewer
 
 Next-generation 5G and 6G network simulation platform powered by NVIDIA CUDA-accelerated RAN, CesiumJS, and AI-driven ray-tracing.
 
@@ -8,12 +8,11 @@ Next-generation 5G and 6G network simulation platform powered by NVIDIA CUDA-acc
 
 - **CesiumJS Integration**: High-precision WGS84 globe with accurate terrain and building data
 - **3D Tiles Streaming**: Efficient rendering of massive datasets (BIM, point clouds)
-- **Base Layer Options**: Sentinel-2 Satellite, CARTO (Dark / Light / Voyager), OpenStreetMap
+- **Base Layer Options**: CARTO (Dark / Light / Voyager), OpenStreetMap
 
 ### 📡 Entity Management & Ray-Traced Planning
 
-- **Radio Units (RU)**: Add, configure, and position 5G/6G radio units with panel type, power, azimuth/tilt, and ray options
-- **Distributed Units (DU)**: Configure DUs with reference frequency, subcarrier spacing, FFT size, and antenna count
+- **Radio Units (RU)**: Add, configure, and position 5G/6G radio units with panel type, power, azimuth/tilt, FFT size, subcarrier spacing, and ray options
 - **User Equipment (UE)**: Place UEs with waypoints, mobility, and panel configuration
 - **Scatterers**: Dynamic scatterer entities with time-indexed positions and orientations
 - **Panels**: Antenna panel configurations (layout, spacing, polarization)
@@ -22,15 +21,15 @@ Next-generation 5G and 6G network simulation platform powered by NVIDIA CUDA-acc
 
 ### 🗄️ Data Sources & APIs
 
-- **MinIO**: Use MinIO (or S3-compatible storage) for Parquet files; proxy requests via `/api/minio` to avoid CORS
+- **S3-compatible storage**: Use the local S3 service (VersityGW, e.g. `http://<worker-host>:9000`) or any S3-compatible store for Parquet files; proxy requests via `/api/s3` to avoid CORS
 - **Iceberg**: Server-side Iceberg REST catalog (e.g., Nessie) with DuckDB for querying Parquet on S3; column projection and filtering via `/api/iceberg`
-- **YML Configuration**: Upload and apply AODT YML scenario files; sync entities (DUs, RUs, UEs, Scatterers, Panels, Spawn Zone) with an in-app YML editor
+- **YML Configuration**: Upload and apply AODT YML scenario files; sync entities (RUs, UEs, Scatterers, Panels, Spawn Zone) with an in-app YML editor
 
 ### 🛠️ Editing & Tools
 
 - **Object Toolbar**: Select, Move, Rotate, and Create tools for entities (RUs, UEs, etc.) with ghost preview and surface snapping
-- **Property Panels**: Edit selected Radio Units, Distributed Units, User Equipment, Scatterers, Panels, and 3D building features in the right sidebar
-- **Timeline**: Time-index playback; load time steps from MinIO / Iceberg-backed data, filter raypaths and entity visibility by time
+- **Property Panels**: Edit selected Radio Units, User Equipment, Scatterers, Panels, and 3D building features in the right sidebar
+- **Timeline**: Time-index playback; load time steps from S3 / Iceberg-backed data, filter raypaths and entity visibility by time
 
 ### 🔬 Simulation & Scenario Parameters
 
@@ -41,8 +40,8 @@ Next-generation 5G and 6G network simulation platform powered by NVIDIA CUDA-acc
 ### 🚀 Performance & Architecture
 
 - **Slice-based Store**: Zustand store split into object, UI, layer, scenario, camera, and data-source slices
-- **Managers**: Dedicated managers for radio units, distributed units, user equipment, scatterers, panels, raypaths, spawn zone, layers, database, data loading, and YML config
-- **Entity Hooks**: `useRadioUnits`, `useDistributedUnits`, `useUserEquipments`, `useScatterers`, `usePanels`, `useSpawnZone`, `useRaypaths` for reactive entity data
+- **Managers**: Dedicated managers for radio units, user equipment, scatterers, panels, raypaths, spawn zone, layers, database, data loading, and YML config
+- **Entity Hooks**: `useRadioUnits`, `useUserEquipments`, `useScatterers`, `usePanels`, `useSpawnZone`, `useRaypaths` for reactive entity data
 - **Testing**: Vitest with unit and integration tests; coverage via `@vitest/coverage-v8`
 
 ### ⚙️ Configurable Parameters
@@ -62,7 +61,7 @@ Next-generation 5G and 6G network simulation platform powered by NVIDIA CUDA-acc
 ## Technology Stack
 
 - **Frontend**: React 19, React Router 7
-- **3D Engine**: Cesium 1.126
+- **3D Engine**: Cesium 1.146
 - **Simulation**: NVIDIA CUDA (backend)
 - **State**: Zustand 5 (slice-based store)
 - **Styling**: Tailwind CSS 4
@@ -120,13 +119,17 @@ npm install
 ```
 
 To build and start the server,
+
 - For most users
+
 ```bash
 # Start production server
 npm run build
 npm run start
 ```
+
 - For internal developers,
+
 ```bash
 # Start development server, use with caution
 npm run dev
@@ -191,7 +194,7 @@ viewer/
 │   ├── store/                # viewerStore, slices, persisted state, and types
 │   ├── test/                 # Vitest setup and integration tests
 │   ├── types/                # Cesium, entity, and simulation types
-│   ├── utils/                # S3, MinIO, GIS tileset, gizmo, and placement helpers
+│   ├── utils/                # S3, GIS tileset, gizmo, and placement helpers
 │   ├── app.css
 │   ├── entry.client.tsx
 │   ├── entry.server.tsx
@@ -212,23 +215,25 @@ viewer/
 
 ### Navigating the Viewer
 
-1. **Base layer**: Choose Sentinel-2, CARTO, or OSM in the left sidebar.
+1. **Base layer**: Choose CARTO or OSM in the left sidebar.
 2. **Tilesets**: Toggle 3D tiles (e.g., Tokyo); use “Zoom to” to fly to a tileset.
 3. **Heat map**: Signal strength uses a Viridis gradient from weak (-180 dBm) to strong (-40 dBm).
-4. **Right sidebar**: Switch between **Entities**, **Rays**, and **Settings**; configure the Iceberg catalog, S3/MinIO endpoint, and scenario in **Settings**.
+4. **Right sidebar**: Switch between **Entities**, **Rays**, and **Settings**; configure the Iceberg catalog, S3 endpoint, and scenario in **Settings**.
 
 The viewer is centered on **Tokyo, Japan** (near Tokyo Tower) by default.
 
-### Data source (MinIO / Iceberg)
+### Data source (S3 / Iceberg)
 
-- In **Settings**, connect using the **Iceberg Catalog** section: REST catalog URI, S3 provider (MinIO or AWS), optional credentials, and bucket/warehouse.
+- In **Settings**, connect using the **Iceberg Catalog** section: REST catalog URI, S3 provider (S3-compatible or AWS), optional credentials, and bucket/warehouse.
 - After connecting, pick a database (namespace), then **Load** / **Refresh** to pull Parquet-backed data. The **Iceberg** API (`/api/iceberg`) is used for catalog queries and DuckDB-backed table access.
 
 ### YML Scenario Files
 
 - Use the header action to open the **YML Editor**.
-- Paste or edit an AODT YML config, then **Apply** to load DUs, Panels, RUs, UEs, Scatterers, and Spawn Zone into the viewer.
+- Paste or edit an AODT YML config, then **Apply** to load Panels, RUs, UEs, Scatterers, and Spawn Zone into the viewer.
+- RU YAML uses `aerial_gnb_fft_size` and `aerial_gnb_subcarrier_spacing`; subcarrier spacing is in kHz.
 - Entity state can be synced from the database and reflected back in the editor.
+- Fresh result tables expose RU subcarrier spacing in Hz and radiated power in Watts. The viewer converts them to kHz and dBm.
 
 ### Timeline
 
@@ -249,7 +254,7 @@ The viewer is centered on **Tokyo, Japan** (near Tokyo Tower) by default.
 
 | Route          | Method | Purpose                                                                                             |
 | -------------- | ------ | --------------------------------------------------------------------------------------------------- |
-| `/api/minio`   | POST   | Proxy requests to MinIO/S3 (e.g., Parquet URLs)                                                     |
+| `/api/s3`      | POST   | Proxy requests to S3 (e.g., Parquet URLs)                                                           |
 | `/api/iceberg` | POST   | Iceberg catalog (listNamespaces, listTables, queryTable, describeTable, testConnection) with DuckDB |
 
 ### ViewerStore (Zustand)
@@ -261,14 +266,14 @@ The viewer state is composed of **slices**:
 - **Layer slice**: Tilesets, base layer, Cesium viewer ref
 - **Scenario slice**: `scenarioParams` (simulation, ray tracing, UE, scatterer options)
 - **Camera slice**: Camera state save/restore
-- **Data source slice**: `dataSourceType` (`"minio"`)
+- **Data source slice**: `dataSourceType` (`"s3"`)
 
-Key types: `RadioUnit`, `DistributedUnit`, `UserEquipment`, `Scatterer`, `Panel`, `Raypath`, `TilesetConfig`, `ScenarioParams` (see `app/types` and `app/store/types.ts`).
+Key types: `RadioUnit`, `UserEquipment`, `Scatterer`, `Panel`, `Raypath`, `TilesetConfig`, `ScenarioParams` (see `app/types` and `app/store/types.ts`).
 
 ## Performance
 
 - **GPU**: CUDA-accelerated ray-tracing and propagation on the backend
-- **3D Tiles**: Loaded from your tile warehouse MinIO endpoint (e.g. `http://your-minio-host:9002`; streaming and LOD for large scenes)
+- **3D Tiles**: Loaded from your tile warehouse S3 endpoint (e.g. `http://your-s3-host:9000`; streaming and LOD for large scenes)
 - **WebGL**: Hardware-accelerated rendering with Cesium (WebGL 2.0)
 - **State**: Zustand with slices to limit re-renders; entity data via managers and hooks
 
@@ -283,7 +288,7 @@ WebGL 2.0 is required. An NVIDIA GPU is recommended for best performance with CU
 
 ## NVIDIA 6G Developer Program
 
-For full capabilities of NVIDIA Aerial Digital Twin:
+For full capabilities of NVIDIA Aerial Omniverse Digital Twin:
 
 - Advanced propagation models
 - Machine learning algorithm testing
@@ -302,4 +307,4 @@ Visit: https://developer.nvidia.com/6g-program
 
 ---
 
-**NVIDIA Aerial Digital Twin** — _Next-Generation Network Simulation_
+**NVIDIA Aerial Omniverse Digital Twin** — _Next-Generation Network Simulation_

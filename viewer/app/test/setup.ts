@@ -33,6 +33,14 @@ class MockCartographic {
       height || 0,
     );
   }
+
+  clone(result?: MockCartographic) {
+    const r = result || new MockCartographic(0, 0, 0);
+    r.longitude = this.longitude;
+    r.latitude = this.latitude;
+    r.height = this.height;
+    return r;
+  }
 }
 
 class MockCartesian3 {
@@ -228,6 +236,9 @@ const mockCesium = {
     CLAMP_TO_GROUND: 1,
   },
   Cesium3DTileFeature: vi.fn(),
+  CesiumTerrainProvider: {
+    fromUrl: vi.fn(async () => ({ availability: {} })),
+  },
   PostProcessStageLibrary: {
     isSilhouetteSupported: vi.fn(() => false),
     createEdgeDetectionStage: vi.fn(() => ({

@@ -1,7 +1,10 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "client.h"
+#include "prims.hpp"
 
 #include <cassert>
 #include <cstdlib>
@@ -12,6 +15,31 @@
 #include <grpcpp/grpcpp.h>
 
 namespace {
+
+template <typename... T_Args>
+concept CanCreateRU =
+    requires(T_Args... args) { aodt::config::Nodes::createRU(args...); };
+
+static_assert(CanCreateRU<int, double, double>);
+static_assert(!CanCreateRU<int, double, double, int>);
+static_assert(CanCreateRU<int, double, double, int, double>);
+
+void test_config_ru_factory_overloads() {
+  std::cout << "Testing config RU factory overloads..." << std::endl;
+
+  using aodt::config::Nodes;
+  using aodt::config::RU;
+
+  const RU defaultWaveform = Nodes::createRU(1, 3600.0, 43.0);
+  assert(defaultWaveform.fftSize() == 4096);
+  assert(defaultWaveform.subcarrierSpacingKHz() == 30.0);
+
+  const RU explicitWaveform = Nodes::createRU(2, 3600.0, 43.0, 1, 60.0);
+  assert(explicitWaveform.fftSize() == 1);
+  assert(explicitWaveform.subcarrierSpacingKHz() == 60.0);
+
+  std::cout << "  PASS config RU factory overloads" << std::endl;
+}
 
 void test_temporal_index_types() {
   std::cout << "Testing temporal index helpers..." << std::endl;
@@ -56,6 +84,7 @@ void test_default_cir_allocation_state() {
   assert(allocation.angles_of_arrival_time_step_offsets.empty());
   assert(allocation.angles_of_departure_ru_offsets_per_ts.empty());
   assert(allocation.angles_of_arrival_ru_offsets_per_ts.empty());
+  assert(!allocation.ValidateAnglesAllocation());
 
   std::cout << "  PASS default CIR allocation state" << std::endl;
 }
@@ -69,8 +98,7 @@ void test_unreachable_server_fails_cleanly() {
   bool threw = false;
 
   try {
-    auto channel =
-        grpc::CreateChannel(server_address, grpc::InsecureChannelCredentials());
+    auto channel = CreateDigitalTwinChannel(server_address);
     DigitalTwinClient client(channel);
     (void)client;
   } catch (const std::runtime_error &e) {
@@ -92,6 +120,7 @@ int main() {
             << std::endl;
 
   try {
+    test_config_ru_factory_overloads();
     test_temporal_index_types();
     test_default_cir_allocation_state();
     test_unreachable_server_fails_cleanly();

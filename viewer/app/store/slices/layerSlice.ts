@@ -15,6 +15,9 @@ import {
 } from "../utils/localStorage";
 import { DEFAULT_BASE_LAYER_ID } from "@/constants/baseLayers";
 
+/** Scene imagery overlay (per-scene ortho texture served at `${vizBaseUrl}imagery/`). */
+export type SceneImageryStatus = "none" | "available";
+
 export interface LayerSlice {
   // State
   rayPathsVisible: boolean;
@@ -23,10 +26,18 @@ export interface LayerSlice {
   baseLayerId: string;
   vizBaseUrl: string | null;
   tileRefreshCounter: number;
+  sceneImageryVisible: boolean;
+  sceneImageryStatus: SceneImageryStatus;
+  sceneImageryCredit: string | null;
 
   // Actions
   toggleLayerVisibility: (layer: "tilesetsVisible") => void;
   toggleRayPathsVisible: () => void;
+  toggleSceneImagery: () => void;
+  setSceneImageryStatus: (
+    status: SceneImageryStatus,
+    credit?: string | null,
+  ) => void;
   toggleTileset: (id: string) => void;
   updateTileset: (id: string, updates: Partial<TilesetConfig>) => void;
   setTilesets: (tilesets: TilesetConfig[]) => void;
@@ -48,6 +59,9 @@ export const createLayerSlice = (
     baseLayerId: DEFAULT_BASE_LAYER_ID,
     vizBaseUrl: null,
     tileRefreshCounter: 0,
+    sceneImageryVisible: true,
+    sceneImageryStatus: "none",
+    sceneImageryCredit: null,
 
     // Actions
     toggleLayerVisibility: (layer) =>
@@ -61,6 +75,7 @@ export const createLayerSlice = (
         saveLayerVisibility({
           rayPathsVisible: updatedState.rayPathsVisible,
           tilesetsVisible: updatedState.tilesetsVisible,
+          sceneImageryVisible: updatedState.sceneImageryVisible,
         });
 
         return newState;
@@ -77,10 +92,28 @@ export const createLayerSlice = (
         saveLayerVisibility({
           rayPathsVisible: updatedState.rayPathsVisible,
           tilesetsVisible: updatedState.tilesetsVisible,
+          sceneImageryVisible: updatedState.sceneImageryVisible,
         });
 
         return newState;
       }),
+
+    toggleSceneImagery: () =>
+      set((state: any) => {
+        const newValue = !state.sceneImageryVisible;
+        saveLayerVisibility({
+          rayPathsVisible: state.rayPathsVisible,
+          tilesetsVisible: state.tilesetsVisible,
+          sceneImageryVisible: newValue,
+        });
+        return { sceneImageryVisible: newValue };
+      }),
+
+    setSceneImageryStatus: (status, credit = null) =>
+      set(() => ({
+        sceneImageryStatus: status,
+        sceneImageryCredit: status === "available" ? credit : null,
+      })),
 
     toggleTileset: (id: string) =>
       set((state: any) => {

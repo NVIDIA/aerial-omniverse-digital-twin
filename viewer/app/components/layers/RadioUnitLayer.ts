@@ -7,6 +7,11 @@ import * as Cesium from "cesium";
 import type { RadioUnit } from "../../store/types";
 import { useViewerStore } from "~/store/viewerStore";
 import { radioUnitManager } from "~/managers/radioUnitManager";
+import { DEFAULT_RADIO_UNIT_PROPERTIES } from "~/constants/entityDefaults";
+import {
+  RADIO_UNIT_NODE_NAME,
+  radioUnitNodeTransformations,
+} from "./radioUnitModel";
 
 /**
  * Layer class to manage radio unit visualization
@@ -48,6 +53,9 @@ class RadioUnitLayer {
     radioUnitManager.subscribe(() => {
       if (this.viewer) {
         this.visualize();
+        // The viewer renders on request; entity properties are callbacks that
+        // read the manager, so request a frame to show the change.
+        this.viewer.scene.requestRender();
       }
     });
   }
@@ -86,14 +94,17 @@ class RadioUnitLayer {
     // Create dynamic position property for drag support
     const positionProperty = new Cesium.CallbackProperty(
       (_time: Cesium.JulianDate | undefined, result?: Cesium.Cartesian3) => {
-        const c = radioUnitManager.get(ru.id)?.position?.cartographic;
+        const ruData = radioUnitManager.get(ru.id);
+        const c = ruData?.position?.cartographic;
         const lon = c != null ? Number(c.longitude) : NaN;
         const lat = c != null ? Number(c.latitude) : NaN;
         const h =
           c != null
-            ? Number.isFinite(Number(c.height))
-              ? Number(c.height)
-              : 0
+            ? (Number.isFinite(Number(c.height)) ? Number(c.height) : 0) +
+              (ruData?.position?.terrainHeight ?? 0) +
+              (Number.isFinite(Number(ruData?.height))
+                ? Number(ruData?.height)
+                : 0)
             : NaN;
         let computed: Cesium.Cartesian3;
         if (
@@ -163,13 +174,23 @@ class RadioUnitLayer {
     );
     entity.orientation = orientationProperty;
 
-    // Load GLB model for radio unit
-    // Note: Cesium doesn't support dynamic non-uniform scaling via CallbackProperty
-    // The model uses a fixed scale, but is positioned at the correct height
+    // Load GLB model for radio unit. The node transformation flips the model so
+    // the arrow sits at the entity position (the antenna) and stretches the
+    // body down to the mount point, h metres below. It is re-evaluated every
+    // frame so edits to the height reshape the model.
+    const nodeTransformationProperty = new Cesium.CallbackProperty(() => {
+      const height = Number(radioUnitManager.get(ru.id)?.height);
+      return radioUnitNodeTransformations(
+        Number.isFinite(height) ? height : DEFAULT_RADIO_UNIT_PROPERTIES.height,
+      )[RADIO_UNIT_NODE_NAME];
+    }, false);
     entity.model = new Cesium.ModelGraphics({
       uri: "glb/radio_unit.glb",
       scale: 1.0,
       color: Cesium.Color.RED.withAlpha(0.9),
+      nodeTransformations: new Cesium.PropertyBag({
+        [RADIO_UNIT_NODE_NAME]: nodeTransformationProperty,
+      }),
     });
     entity.label = new Cesium.LabelGraphics({
       text: `RU ${ru.id}`,

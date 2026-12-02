@@ -1,0 +1,57 @@
+# Build directories
+build/
+build_*/
+client/build/
+
+# Compiled shared objects
+*.so
+
+# Python bytecode and tool caches
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# Python packaging metadata (written by pip when installing from source,
+# e.g. `pip install mobility/`)
+*.egg-info/
+
+# Mobility wheel staged into sim/ for Dockerfile.runtime (see sim/container/build_runtime.sh)
+sim/mobility_dist/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Generated protobuf/gRPC files
+*.pb.cc
+*.pb.h
+*.grpc.pb.cc
+*.grpc.pb.h
+*_pb2.py
+*_pb2_grpc.py
+
+# Node
+node_modules/
+.react-router/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Documentation build output
+docs/_build/
+
+# Server logs
+dt_server.log

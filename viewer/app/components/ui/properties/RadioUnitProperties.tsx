@@ -3,13 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useRef, useEffect, useMemo } from "react";
+import React, { useRef, useEffect, useMemo, useState } from "react";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { useViewerStore } from "../../../store/viewerStore";
 import * as Cesium from "cesium";
 import { getEntityIdByType } from "@/services/cesium";
 import { useRadioUnits, usePanels } from "@/hooks/entities";
 import { radioUnitManager } from "~/managers/radioUnitManager";
-import { normalizeRuPanelTypeKey } from "@/utils/ruDuAutoAssign";
+import { raypathManager } from "~/managers/raypathManager";
+import { normalizeRuPanelTypeKey } from "@/utils/ruPanelUtils";
+import type { RadioUnit } from "@/types";
+
+/** Altitude of the RU mount point above the WGS84 ellipsoid (metres). */
+const mountAltitude = (ru: RadioUnit) =>
+  ru.position.cartographic.height + (ru.position.terrainHeight ?? 0);
 
 export const RadioUnitProperties: React.FC = () => {
   const { selectedObject, setSelectedObject, zoomTo } = useViewerStore();
@@ -20,6 +27,15 @@ export const RadioUnitProperties: React.FC = () => {
   const panelsSorted = useMemo(
     () => Array.from(panels.values()).sort((a, b) => a.id - b.id),
     [panels],
+  );
+
+  // Ray visibility lives in raypathManager's RU filter (the Rays tab drives it
+  // too); re-render when it changes so the Rays button stays in sync.
+  const [, setFilterVersion] = useState(0);
+  useEffect(
+    () =>
+      raypathManager.subscribeToFilters(() => setFilterVersion((v) => v + 1)),
+    [],
   );
 
   const itemRefs = useRef<{ [key: string]: HTMLDivElement | null }>({});
@@ -156,8 +172,8 @@ export const RadioUnitProperties: React.FC = () => {
                       <label className="block text-xs text-gray-400 mb-1">
                         Cell ID
                       </label>
-                      <input
-                        type="number"
+                      <NumberInput
+                        integer
                         min="0"
                         max="10000"
                         className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white"
@@ -175,16 +191,20 @@ export const RadioUnitProperties: React.FC = () => {
                       </label>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const enable = !raypathManager.isRuEnabled(ru.id);
+                          raypathManager.setRuFilter(ru.id, enable);
                           radioUnitManager.update(ru.id, {
-                            enableRays: !ru.enableRays,
-                          })
-                        }
+                            enableRays: enable,
+                          });
+                        }}
                         className={
                           "w-full h-7 rounded border border-gray-700 flex items-center justify-center font-medium text-xs transition-all cursor-pointer"
                         }
                       >
-                        {ru.enableRays ? "Enabled" : "Disabled"}
+                        {raypathManager.isRuEnabled(ru.id)
+                          ? "Enabled"
+                          : "Disabled"}
                       </button>
                     </div>
                   </div>
@@ -249,41 +269,76 @@ export const RadioUnitProperties: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* DU Assignment */}
-                  <div className="grid grid-cols-[1fr_2fr] gap-3">
+                  {/* Altitude: the mount point sits on the surface the RU
+                      was placed on (ground or roof) and the antenna is
+                      `height` metres above it. Both are derived, so they are
+                      shown read-only; the height field below is what moves
+                      the antenna up and down. */}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        className="block text-xs text-gray-400 mb-1"
+                        title="Altitude of the mount point (base of the RU, on the ground or roof it was placed on) above the WGS84 ellipsoid"
+                      >
+                        Mount alt above WGS84 ellipsoid [m]
+                      </label>
+                      <div className="text-white font-mono text-xs bg-gray-800 px-2 py-1 rounded">
+                        {mountAltitude(ru).toFixed(2)}
+                      </div>
+                    </div>
+                    <div>
+                      <label
+                        className="block text-xs text-gray-400 mb-1"
+                        title="Mount altitude plus the RU height"
+                      >
+                        Antenna alt above WGS84 ellipsoid [m]
+                      </label>
+                      <div className="text-white font-mono text-xs bg-gray-800 px-2 py-1 rounded">
+                        {(mountAltitude(ru) + (ru.height || 0)).toFixed(2)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Waveform */}
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs text-gray-400 mb-1">
-                        DU ID
+                        FFT Size
                       </label>
-                      <input
-                        type="number"
-                        className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white"
-                        value={ru.duId}
-                        onChange={(e) =>
-                          radioUnitManager.update(ru.id, {
-                            duId: parseInt(e.target.value) || -1,
-                          })
-                        }
-                        disabled={!ru.duManualAssign}
+                      <NumberInput
+                        integer
+                        min="1"
+                        step="1"
+                        className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
+                        value={ru.fftSize}
+                        onChange={(e) => {
+                          const next = e.currentTarget.valueAsNumber;
+                          if (Number.isInteger(next) && next > 0) {
+                            radioUnitManager.update(ru.id, {
+                              fftSize: next,
+                            });
+                          }
+                        }}
                       />
                     </div>
                     <div>
                       <label className="block text-xs text-gray-400 mb-1">
-                        DU Assignment
+                        Subcarrier Spacing [kHz]
                       </label>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          radioUnitManager.update(ru.id, {
-                            duManualAssign: !ru.duManualAssign,
-                          })
-                        }
-                        className={
-                          "w-full h-7 rounded border border-gray-700 flex items-center justify-center font-medium text-xs transition-all cursor-pointer"
-                        }
-                      >
-                        {ru.duManualAssign ? "Manual" : "Automatic"}
-                      </button>
+                      <input
+                        type="number"
+                        step="0.1"
+                        className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
+                        value={ru.subcarrierSpacingKHz}
+                        onChange={(e) => {
+                          const next = e.currentTarget.valueAsNumber;
+                          if (Number.isFinite(next) && next > 0) {
+                            radioUnitManager.update(ru.id, {
+                              subcarrierSpacingKHz: next,
+                            });
+                          }
+                        }}
+                      />
                     </div>
                   </div>
 
@@ -323,8 +378,7 @@ export const RadioUnitProperties: React.FC = () => {
                       <label className="block text-xs text-gray-400 mb-1">
                         Radiated Power [dBm]
                       </label>
-                      <input
-                        type="number"
+                      <NumberInput
                         step="0.1"
                         min="-20"
                         max="80"
@@ -332,7 +386,7 @@ export const RadioUnitProperties: React.FC = () => {
                         value={ru.radiatedPower}
                         onChange={(e) =>
                           radioUnitManager.update(ru.id, {
-                            radiatedPower: parseFloat(e.target.value) || 43.0,
+                            radiatedPower: e.target.valueAsNumber,
                           })
                         }
                       />
@@ -342,11 +396,13 @@ export const RadioUnitProperties: React.FC = () => {
                   {/* Antenna Configuration */}
                   <div className="grid grid-cols-3 gap-3">
                     <div>
-                      <label className="block text-xs text-gray-400 mb-1">
+                      <label
+                        className="block text-xs text-gray-400 mb-1"
+                        title="Height of the antenna above the mount point (the mast the RU is drawn on). The vertical gizmo arrow changes this value."
+                      >
                         Height [m]
                       </label>
-                      <input
-                        type="number"
+                      <NumberInput
                         step="0.1"
                         min="0.5"
                         max="100"
@@ -363,8 +419,7 @@ export const RadioUnitProperties: React.FC = () => {
                       <label className="block text-xs text-gray-400 mb-1">
                         Mechanical Azimuth [°]
                       </label>
-                      <input
-                        type="number"
+                      <NumberInput
                         step="1"
                         min="0"
                         max="360"
@@ -381,8 +436,7 @@ export const RadioUnitProperties: React.FC = () => {
                       <label className="block text-xs text-gray-400 mb-1">
                         Mechanical Tilt [°]
                       </label>
-                      <input
-                        type="number"
+                      <NumberInput
                         step="1"
                         min="0"
                         max="360"

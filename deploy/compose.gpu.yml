@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# GPU override — apply this when running containers that need GPU access:
+#
+#   docker compose -f docker/compose.yml -f docker/compose.gpu.yml run --rm worker bash
+
+services:
+
+  worker:
+    ipc: host
+    # Cross-container CUDA IPC (cudaIpcOpenMemHandle) needs the importing and
+    # exporting processes to resolve each other via /proc, which requires a
+    # shared PID namespace — ipc:host alone (SysV/POSIX IPC namespace) is not
+    # sufficient. See the matching --pid host on the dt_e2e test client.
+    pid: host
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${GPU:-0}"]
+              capabilities: [gpu]

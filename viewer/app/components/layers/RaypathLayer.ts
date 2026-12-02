@@ -11,33 +11,48 @@ import { useViewerStore } from "@/store/viewerStore";
 import { raypathManager } from "~/managers/raypathManager";
 import type { Raypath } from "@/types";
 
-let fallbackRaypathIdCounter = 0;
+/**
+ * The Cesium build the viewer runs (loaded from the CDN in root.tsx). Scene
+ * primitives must come from it: a PolylineCollection from the bundled npm
+ * copy never sees the scene's WebGL context and fails to render.
+ */
+function runtimeCesium(): typeof Cesium {
+  return (typeof window !== "undefined" && window.Cesium) || Cesium;
+}
 
-function createRaypathEntityId(): string {
-  const randomUUID = globalThis.crypto?.randomUUID;
+/** Built time steps kept on the GPU; older ones are rebuilt when revisited. */
+const MAX_BUILT_TIME_STEPS = 32;
 
-  if (typeof randomUUID === "function") {
-    return `raypath-${randomUUID.call(globalThis.crypto)}`;
-  }
-
-  fallbackRaypathIdCounter += 1;
-  return `raypath-${Date.now().toString(36)}-${fallbackRaypathIdCounter.toString(36)}`;
+/** One time step's rays, drawn as a single batched primitive. */
+interface TimeStepBatch {
+  collection: Cesium.PolylineCollection;
+  /** The ray each polyline draws, in the same order. */
+  rays: Raypath[];
+  polylines: Cesium.Polyline[];
 }
 
 /**
- * High-performance layer class to manage raypath visualization
- * Auto-subscribes to viewer from store and raypathManager for data
+ * Draws the raypaths of the current time step.
+ *
+ * Rays are grouped by time step. A time step's rays become one
+ * PolylineCollection the first time it is shown, and only the current time
+ * step's collection is shown. Unlike one Entity per ray, the per-frame cost
+ * does not grow with the number of rays loaded, so large ray shares stay
+ * usable; building a busy time step is what may slow playback down.
  */
 class RaypathLayer {
   private viewer: Cesium.Viewer | null = null;
-  private isVisible: boolean = true; // Track visibility state
+  private isVisible: boolean = true;
 
-  // Cache for expensive computations
   private colorCache: Map<number, Cesium.Color> = new Map();
 
-  // Track entities by their RU and UE IDs for filtering
-  private entityRuUeMap: Map<string, { ruId: number; ueId: number }> =
-    new Map();
+  /** Rays to draw, by time step. */
+  private raysByTime: Map<number, Raypath[]> = new Map();
+  /** Built time steps, oldest use first (Map keeps insertion order). */
+  private batches: Map<number, TimeStepBatch> = new Map();
+  /** Time step whose batch is shown, if any. */
+  private shownTimeIdx: number | null = null;
+  private removeTickListener: (() => void) | null = null;
 
   // Max power (dB) across current raypaths; used for min_visible_power = maxPowerDb - maxDynamicRangeDB
   private maxPowerDb: number = -Infinity;
@@ -51,9 +66,8 @@ class RaypathLayer {
    */
   private setupSubscriptions() {
     // Initialise from current store state (handles HMR / late instantiation)
-    this.viewer = useViewerStore.getState().cesiumViewer ?? null;
+    this.attachViewer(useViewerStore.getState().cesiumViewer ?? null);
 
-    // Subscribe to viewer changes from store
     let prevViewer = this.viewer;
     let prevRayPathsVisible = useViewerStore.getState().rayPathsVisible;
     let prevMaxDynamicRangeDB =
@@ -62,7 +76,8 @@ class RaypathLayer {
 
     useViewerStore.subscribe((state) => {
       if (state.cesiumViewer !== prevViewer) {
-        this.viewer = state.cesiumViewer ?? null;
+        this.clear();
+        this.attachViewer(state.cesiumViewer ?? null);
         prevViewer = this.viewer;
 
         // If viewer just became available and manager already has data, visualize
@@ -75,7 +90,6 @@ class RaypathLayer {
       if (state.rayPathsVisible !== prevRayPathsVisible) {
         prevRayPathsVisible = state.rayPathsVisible;
         this.setVisibility(state.rayPathsVisible);
-        this.updateEntityVisibility();
       }
 
       // React to max dynamic range (power visibility threshold)
@@ -92,54 +106,80 @@ class RaypathLayer {
       }
     });
 
-    // Subscribe to filter changes (update entity visibility without re-rendering)
+    // Subscribe to filter changes (update visibility without rebuilding)
     raypathManager.subscribeToFilters(() => {
       this.updateEntityVisibility();
     });
   }
 
-  /**
-   * Clear all raypath entities from the viewer
-   */
-  clear() {
-    if (!this.viewer) return;
-
-    // Remove all raypath entities
-    for (const entityId of this.entityRuUeMap.keys()) {
-      const entity = this.viewer.entities.getById(entityId);
-      if (entity) {
-        this.viewer.entities.remove(entity);
-      }
-    }
-
-    this.entityRuUeMap.clear();
-    this.colorCache.clear();
+  /** Follow the viewer's clock to show the current time step's rays. */
+  private attachViewer(viewer: Cesium.Viewer | null) {
+    this.removeTickListener?.();
+    this.removeTickListener = null;
+    this.viewer = viewer;
+    if (!viewer) return;
+    this.removeTickListener = viewer.clock.onTick.addEventListener((clock) =>
+      this.showTimeStep(timeIdxAt(clock.currentTime)),
+    );
   }
 
   /**
-   * Request scene render when filter state changes
-   * The CallbackProperty on each entity's show property dynamically checks filter state
+   * Remove every built time step from the viewer and forget the rays, so a
+   * later viewer only draws what the manager holds then.
+   */
+  clear() {
+    for (const batch of this.batches.values()) {
+      this.destroyBatch(batch);
+    }
+    this.batches.clear();
+    this.raysByTime = new Map();
+    this.shownTimeIdx = null;
+    this.viewer?.scene.requestRender();
+  }
+
+  private destroyBatch(batch: TimeStepBatch) {
+    const primitives = this.viewer?.scene.primitives;
+    if (primitives && !primitives.isDestroyed()) {
+      // remove() destroys the collection (primitives.destroyPrimitives).
+      primitives.remove(batch.collection);
+    }
+    if (!batch.collection.isDestroyed()) batch.collection.destroy();
+  }
+
+  /**
+   * Re-apply the RU/UE filters and the power threshold to the shown rays
    */
   private updateEntityVisibility() {
     if (!this.viewer) return;
-    // Request a scene render to reflect the updated visibility
+    const batch =
+      this.shownTimeIdx === null
+        ? undefined
+        : this.batches.get(this.shownTimeIdx);
+    if (batch) this.applyFilters(batch);
     this.viewer.scene.requestRender();
   }
 
+  private applyFilters(batch: TimeStepBatch) {
+    const maxDynamicRangeDB =
+      useViewerStore.getState().scenarioParams.maxDynamicRangeDB;
+    const minVisiblePower = this.maxPowerDb - maxDynamicRangeDB;
+    batch.rays.forEach((ray, i) => {
+      batch.polylines[i].show =
+        raypathManager.isRuEnabled(ray.ru_id) &&
+        raypathManager.isUeEnabled(ray.ue_id) &&
+        ray.power_dB >= minVisiblePower;
+    });
+  }
+
   /**
-   * Set visibility of all raypath entities
+   * Set visibility of all raypaths
    */
   setVisibility(visible: boolean) {
     this.isVisible = visible;
-    if (!this.viewer) return;
-
-    for (const entityId of this.entityRuUeMap.keys()) {
-      const entity = this.viewer.entities.getById(entityId);
-      if (entity) {
-        entity.show = visible;
-      }
+    for (const [timeIdx, batch] of this.batches) {
+      batch.collection.show = visible && timeIdx === this.shownTimeIdx;
     }
-    this.viewer.scene.requestRender();
+    this.viewer?.scene.requestRender();
   }
 
   /**
@@ -148,11 +188,6 @@ class RaypathLayer {
   private getColorForPower(powerDb: number): Cesium.Color {
     // Handle invalid power values
     if (powerDb === undefined || powerDb === null || isNaN(powerDb)) {
-      console.warn(
-        "[RaypathLayer] Invalid power_dB value:",
-        powerDb,
-        "using default -100",
-      );
       powerDb = -100; // Default fallback value
     }
 
@@ -163,7 +198,7 @@ class RaypathLayer {
       const [r, g, b] = getViridisColor(powerDb);
       this.colorCache.set(
         key,
-        new Cesium.Color(r / 255, g / 255, b / 255, 1.0),
+        new (runtimeCesium().Color)(r / 255, g / 255, b / 255, 1.0),
       );
     }
 
@@ -171,49 +206,10 @@ class RaypathLayer {
   }
 
   /**
-   * Batch convert raypath points.
-   */
-  private batchSamplePoints(
-    raypaths: Raypath[],
-  ): Map<Raypath, Cesium.Cartographic[]> {
-    if (!this.viewer) {
-      return new Map<Raypath, Cesium.Cartographic[]>();
-    }
-
-    // Collect ALL unique points from ALL raypaths
-    const allPoints: number[][] = [];
-    const raypathPointRanges: Array<{
-      start: number;
-      end: number;
-      raypath: Raypath;
-    }> = [];
-
-    let currentIndex = 0;
-    for (const raypath of raypaths) {
-      const start = currentIndex;
-      const end = currentIndex + raypath.points.length;
-      raypathPointRanges.push({ start, end, raypath });
-      allPoints.push(...raypath.points);
-      currentIndex = end;
-    }
-
-    // Use cached transform matrix for conversion
-    const cartographicBatch = localToCartographicBatched(allPoints);
-
-    // Map converted positions back to each raypath
-    const cartographicPositionsMap = new Map<Raypath, Cesium.Cartographic[]>();
-    for (const { start, end, raypath } of raypathPointRanges) {
-      cartographicPositionsMap.set(
-        raypath,
-        cartographicBatch.slice(start, end),
-      );
-    }
-
-    return cartographicPositionsMap;
-  }
-
-  /**
-   * Visualize raypaths.
+   * Take the manager's rays: regroup them by time step and redraw the
+   * current one. A built time step whose rays did not change is kept (a
+   * load in progress adds time steps without touching earlier ones); the
+   * others are built again when they are next shown.
    */
   async visualize() {
     if (!this.viewer) {
@@ -223,11 +219,6 @@ class RaypathLayer {
 
     const raypaths = raypathManager.getAll();
 
-    if (raypaths.length === 0) {
-      this.clear();
-      return;
-    }
-
     // For power-based visibility: min_visible_power = max(power_dB) - max_dynamic_range
     // Avoid spreading large ray arrays into Math.max; it can exceed the JS call stack.
     this.maxPowerDb = raypaths.reduce(
@@ -236,104 +227,129 @@ class RaypathLayer {
       -Infinity,
     );
 
-    // Clear existing raypaths
-    this.clear();
+    this.raysByTime = new Map();
+    for (const ray of raypaths) {
+      const list = this.raysByTime.get(ray.time_idx);
+      if (list) list.push(ray);
+      else this.raysByTime.set(ray.time_idx, [ray]);
+    }
 
-    // Batch convert all raypath points at once
-    const cartographicPositionsMap = this.batchSamplePoints(raypaths);
+    for (const [timeIdx, batch] of this.batches) {
+      if (sameRays(batch.rays, this.raysByTime.get(timeIdx))) continue;
+      this.destroyBatch(batch);
+      this.batches.delete(timeIdx);
+    }
+    if (this.shownTimeIdx !== null) {
+      const shown = this.batches.get(this.shownTimeIdx);
+      // The power threshold follows the strongest ray, which may have changed.
+      if (shown) this.applyFilters(shown);
+      else this.shownTimeIdx = null;
+    }
 
-    // Create entities synchronously now that positions are converted
-    let createdCount = 0;
-    let skippedNoPositions = 0;
+    this.showTimeStep(timeIdxAt(this.viewer.clock.currentTime));
+    this.viewer.scene.requestRender();
+  }
 
-    for (const raypath of raypaths) {
-      const cartographicPositions = cartographicPositionsMap.get(raypath);
+  /** Show `timeIdx`'s rays (building them if needed) and hide the others. */
+  private showTimeStep(timeIdx: number) {
+    if (!this.viewer || timeIdx === this.shownTimeIdx) return;
 
-      if (!cartographicPositions) {
-        skippedNoPositions++;
-        continue;
+    const previous =
+      this.shownTimeIdx === null
+        ? undefined
+        : this.batches.get(this.shownTimeIdx);
+    if (previous) previous.collection.show = false;
+    this.shownTimeIdx = timeIdx;
+
+    let batch = this.batches.get(timeIdx);
+    if (batch) {
+      // Mark as most recently used.
+      this.batches.delete(timeIdx);
+      this.batches.set(timeIdx, batch);
+    } else {
+      const rays = this.raysByTime.get(timeIdx);
+      if (rays && rays.length > 0) {
+        batch = this.buildBatch(rays);
+        this.batches.set(timeIdx, batch);
+        this.evictOldBatches();
       }
+    }
 
-      this.createRaypathEntity(raypath, cartographicPositions);
-      createdCount++;
+    if (batch) {
+      this.applyFilters(batch);
+      batch.collection.show = this.isVisible;
+    }
+    this.viewer.scene.requestRender();
+  }
+
+  private evictOldBatches() {
+    for (const [timeIdx, batch] of this.batches) {
+      if (this.batches.size <= MAX_BUILT_TIME_STEPS) break;
+      if (timeIdx === this.shownTimeIdx) continue;
+      this.destroyBatch(batch);
+      this.batches.delete(timeIdx);
     }
   }
 
-  /**
-   * Create a single raypath entity synchronously.
-   */
-  private createRaypathEntity(
-    raypath: Raypath,
-    cartographicPositions: Cesium.Cartographic[],
-  ): void {
-    if (!this.viewer) return;
-    if (cartographicPositions.length < 2) {
-      console.warn("[RaypathLayer] Raypath has less than 2 points, skipping");
-      return;
+  /** One time step's rays as a single polyline collection. */
+  private buildBatch(rays: Raypath[]): TimeStepBatch {
+    const allPoints: number[][] = [];
+    for (const ray of rays) {
+      for (const point of ray.points) allPoints.push(point);
+    }
+    const cartographics = localToCartographicBatched(allPoints);
+
+    const C = runtimeCesium();
+    const collection = new C.PolylineCollection();
+    collection.show = false;
+    const drawn: Raypath[] = [];
+    const polylines: Cesium.Polyline[] = [];
+    let offset = 0;
+    for (const ray of rays) {
+      const positions = cartographics
+        .slice(offset, offset + ray.points.length)
+        .map((c) =>
+          C.Cartesian3.fromRadians(c.longitude, c.latitude, c.height),
+        );
+      offset += ray.points.length;
+      if (positions.length < 2) continue;
+      polylines.push(
+        collection.add({
+          positions,
+          width: 1,
+          // Own material per polyline: destroying a collection destroys
+          // its polylines' materials.
+          material: C.Material.fromType("Color", {
+            color: this.getColorForPower(ray.power_dB),
+          }),
+        }),
+      );
+      drawn.push(ray);
     }
 
-    const cartesianPositions = cartographicPositions.map((position) =>
-      Cesium.Cartesian3.fromRadians(
-        position.longitude,
-        position.latitude,
-        position.height,
-      ),
-    );
-
-    // Use cached color
-    const color = this.getColorForPower(raypath.power_dB);
-
-    // Calculate time availability for this raypath based on time_idx
-    const startTime = Cesium.JulianDate.addSeconds(
-      TIMELINE_CONFIG.baseTime,
-      raypath.time_idx * TIMELINE_CONFIG.timeStep,
-      new Cesium.JulianDate(),
-    );
-    const stopTime = Cesium.JulianDate.addSeconds(
-      startTime,
-      TIMELINE_CONFIG.timeStep,
-      new Cesium.JulianDate(),
-    );
-
-    // Create polyline entity with time-based availability
-    // Use half-open interval [start, stop) to prevent overlapping at boundaries
-    const id = createRaypathEntityId();
-
-    // Store the entity's RU and UE IDs for filtering
-    const ruId = raypath.ru_id;
-    const ueId = raypath.ue_id;
-    this.entityRuUeMap.set(id, { ruId, ueId });
-
-    const entity = this.viewer.entities.getOrCreateEntity(id);
-    entity.show = this.isVisible;
-    entity.availability = new Cesium.TimeIntervalCollection([
-      new Cesium.TimeInterval({
-        start: startTime,
-        stop: stopTime,
-        isStartIncluded: true,
-        isStopIncluded: false, // Exclusive stop to prevent overlap
-      }),
-    ]);
-    entity.polyline = new Cesium.PolylineGraphics({
-      positions: new Cesium.ConstantProperty(cartesianPositions),
-      width: new Cesium.ConstantProperty(1),
-      material: new Cesium.ColorMaterialProperty(
-        new Cesium.ConstantProperty(color),
-      ),
-      clampToGround: new Cesium.ConstantProperty(false),
-      arcType: new Cesium.ConstantProperty(Cesium.ArcType.NONE),
-      // Dynamically check filter state: RU/UE and power >= min_visible_power
-      show: new Cesium.CallbackProperty(() => {
-        const ruUeOk =
-          raypathManager.isRuEnabled(ruId) && raypathManager.isUeEnabled(ueId);
-        const maxDynamicRangeDB =
-          useViewerStore.getState().scenarioParams.maxDynamicRangeDB;
-        const minVisiblePower = this.maxPowerDb - maxDynamicRangeDB;
-        const powerOk = raypath.power_dB >= minVisiblePower;
-        return ruUeOk && powerOk;
-      }, false),
-    });
+    this.viewer!.scene.primitives.add(collection);
+    return { collection, rays: drawn, polylines };
   }
+}
+
+/** Whether `next` holds exactly the rays a batch was built from. */
+function sameRays(built: Raypath[], next: Raypath[] | undefined): boolean {
+  if (!next || next.length !== built.length) return false;
+  const rays = new Set(next);
+  return built.every((ray) => rays.has(ray));
+}
+
+/**
+ * Time step shown at `time`. A time step covers
+ * [baseTime + time_idx * timeStep, baseTime + (time_idx + 1) * timeStep).
+ */
+function timeIdxAt(time: Cesium.JulianDate): number {
+  const seconds = Cesium.JulianDate.secondsDifference(
+    time,
+    TIMELINE_CONFIG.baseTime,
+  );
+  // A small epsilon so the exact start of a step is not rounded down.
+  return Math.floor(seconds / TIMELINE_CONFIG.timeStep + 1e-9);
 }
 
 // Export singleton instance

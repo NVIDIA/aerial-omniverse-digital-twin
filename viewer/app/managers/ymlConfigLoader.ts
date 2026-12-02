@@ -7,7 +7,7 @@
  * YML Configuration Loader
  *
  * Parses an uploaded AODT YML configuration file and populates
- * the entity managers (DUs, Panels, RUs, Scenario, UEs, Scatterers) with the
+ * the entity managers (Panels, RUs, Scenario, UEs, Scatterers) with the
  * declared entities, using code defaults for any unspecified attributes.
  */
 import jsYaml from "js-yaml";
@@ -15,7 +15,6 @@ import * as Cesium from "cesium";
 
 import { databaseManager } from "./databaseManager";
 import { radioUnitManager } from "./radioUnitManager";
-import { distributedUnitManager } from "./distributedUnitManager";
 import { userEquipmentManager } from "./userEquipmentManager";
 import { panelManager } from "./panelManager";
 import { scattererManager } from "./scattererManager";
@@ -25,6 +24,7 @@ import { spawnZoneLayer } from "@/components/layers/SpawnZoneLayer";
 import {
   refreshGisTilesetsFromConfig,
   useViewerStore,
+  getTerrainProvider,
 } from "@/store/viewerStore";
 import {
   DEFAULT_S3_WAREHOUSE_SEGMENT,
@@ -32,18 +32,25 @@ import {
   joinS3PathSegments,
   normalizeWarehouseGisDatasetPath,
 } from "@/utils/gisTilesets";
-import { localToCartographic, setCoordinateConfig } from "@/services/cesium";
+import {
+  localToCartographic,
+  setCoordinateConfig,
+  canSampleTerrain,
+} from "@/services/cesium";
+import { resolveS3ResourceForCesium } from "@/hooks/cesium/useCesiumViewer";
+import {
+  getLoadedTilesets,
+  tilesetLoaded,
+} from "@/components/layers/TileManager";
 import {
   DEFAULT_RADIO_UNIT_PROPERTIES,
-  DEFAULT_DISTRIBUTED_UNIT_PROPERTIES,
   DEFAULT_USER_EQUIPMENT_PROPERTIES,
 } from "@/constants/entityDefaults";
-import { normalizeRuPanelTypeKey } from "@/utils/ruDuAutoAssign";
-import { minioClient } from "@/services/database";
+import { normalizeRuPanelTypeKey } from "@/utils/ruPanelUtils";
+import { s3Client } from "@/services/database";
 
 import type {
   RadioUnit,
-  DistributedUnit,
   UserEquipment,
   Scatterer,
   Panel,
@@ -63,13 +70,6 @@ type YmlPositionValue =
   | { lat: number; lon: number; alt?: number }
   | { pos: { x: number; y: number; z: number } }
   | { pos: { lat: number; lon: number; alt?: number } };
-
-interface YmlDUAdd {
-  id: number;
-  /** Flat `{ x, y, z }` / `{ lat, lon, alt? }` or nested `{ pos: { x, y, z } }` (AODT exports). Legacy `position` still accepted when loading. */
-  pos?: YmlPositionValue;
-  position?: YmlPositionValue;
-}
 
 interface YmlPanelAdd {
   id: number;
@@ -102,11 +102,6 @@ interface YmlUpdateEntry {
 }
 
 interface YmlSimConfig {
-  DUs?: {
-    add?: YmlDUAdd[];
-    update?: YmlUpdateEntry[];
-    default?: string;
-  };
   Panels?: {
     add?: YmlPanelAdd[];
     update?: YmlUpdateEntry[];
@@ -139,34 +134,43 @@ interface YmlConfig {
   gis?: Record<string, any>;
 }
 
-type MinioS3Provider = "aws" | "minio";
+/**
+ * S3 provider values accepted by the simulation backend (sim YAML `provider`).
+ * `s3compatible` is any custom S3 endpoint (e.g. the local `local-s3` service).
+ */
+export type S3Provider = "aws" | "s3compatible";
 
-interface MinioStoredConnection {
+interface S3StoredConnection {
   catalogType?: "rest" | "glue";
   glueRegion?: string;
   catalogUri: string;
   s3Endpoint: string;
   s3BucketName: string;
-  s3Provider: MinioS3Provider;
+  s3Provider: S3Provider;
   accessKey?: string;
   secretKey?: string;
 }
 
-function normalizeS3Provider(value: unknown): MinioS3Provider | undefined {
+/**
+ * Returns the provider if it is one the backend accepts (case-insensitive),
+ * otherwise undefined. Legacy values such as `minio` or `versity` are not
+ * mapped: the backend rejects them, so the viewer does not accept them either.
+ */
+export function normalizeS3Provider(value: unknown): S3Provider | undefined {
   if (typeof value !== "string") return undefined;
   const lower = value.toLowerCase();
-  if (lower === "minio" || lower === "aws") return lower;
+  if (lower === "s3compatible" || lower === "aws") return lower;
   return undefined;
 }
 
 /**
  * Reads db.parquet_export.iceberg.catalog_uri and db.s3_config (or first
- * db.parquet_export.s3_configs[] entry) for MinIO / catalog form fields.
+ * db.parquet_export.s3_configs[] entry) for S3 / catalog form fields.
  */
-export function extractMinioFieldsFromYml(
+export function extractS3FieldsFromYml(
   config: Record<string, unknown>,
-): Partial<MinioStoredConnection> {
-  const out: Partial<MinioStoredConnection> = {};
+): Partial<S3StoredConnection> {
+  const out: Partial<S3StoredConnection> = {};
   const db = config.db;
   if (!db || typeof db !== "object") {
     return out;
@@ -265,7 +269,7 @@ async function fetchSceneMetadata(
     "sim",
     "master_metadata.json",
   );
-  const meta = await minioClient.fetchJson(url);
+  const meta = await s3Client.fetchJson(url);
   if (!meta) return;
 
   const lat = typeof meta.center_lat === "number" ? meta.center_lat : undefined;
@@ -296,7 +300,7 @@ export async function fetchAvailableMaterials(): Promise<void> {
   if (!url) return;
 
   try {
-    const data = await minioClient.fetchJson(url);
+    const data = await s3Client.fetchJson(url);
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       console.warn("[fetchAvailableMaterials] Invalid materials.json format");
       return;
@@ -335,36 +339,14 @@ const DEFAULT_PANEL_PROPERTIES: Omit<Panel, "id"> = {
 // Attribute Mapping: YML key → entity property
 // ============================================================================
 
-const DU_ATTRIBUTE_MAP: Record<string, keyof DistributedUnit> = {
-  aerial_du_num_antennas: "numAntennas",
-  aerial_du_subcarrier_spacing: "subcarrierSpacing",
-  aerial_du_fft_size: "fftSize",
-  aerial_du_max_channel_bandwidth: "maxChannelBandwidth",
-  aerial_du_reference_freq: "referenceFreq",
-};
-
-/**
- * YAML may use subcarrier spacing in kHz (15, 30, 60, …) or Hz (15000, 30000).
- * {@link DistributedUnit.subcarrierSpacing} is always Hz (UI shows kHz).
- */
-function normalizeDuSubcarrierSpacingHz(stored: number): number {
-  if (!Number.isFinite(stored) || stored <= 0) return stored;
-  // Shorthand kHz values; larger literals are already Hz (e.g. 30000).
-  if (stored <= 1000) {
-    return stored * 1000;
-  }
-  return stored;
-}
-
 const RU_ATTRIBUTE_MAP: Record<string, keyof RadioUnit> = {
   aerial_gnb_mech_azimuth: "mechAzimuth",
   aerial_gnb_mech_tilt: "mechTilt",
   aerial_gnb_height: "height",
   aerial_gnb_radiated_power: "radiatedPower",
   aerial_gnb_panel_type: "panelType",
-  aerial_gnb_enable_rays: "enableRays",
-  aerial_gnb_du_id: "duId",
-  aerial_gnb_du_manual_assign: "duManualAssign",
+  aerial_gnb_fft_size: "fftSize",
+  aerial_gnb_subcarrier_spacing: "subcarrierSpacingKHz",
   aerial_gnb_cell_id: "cellId",
   aerial_gnb_carrier_freq: "carrierFreqMHz",
 };
@@ -393,6 +375,7 @@ const SCENARIO_ATTRIBUTE_MAP: Record<string, keyof ScenarioParams> = {
   sim_enable_dynamic_scattering: "enableDynamicScattering",
   um_num_vehicles: "maxNumVehicles",
   sim_slots_per_batch: "slotsPerBatch",
+  sim_samples_per_slot: "samplesPerSlot",
   sim_batches: "batches",
 };
 
@@ -425,8 +408,6 @@ function reverseMap<V extends string>(
   return reversed as Record<V, string>;
 }
 
-const REVERSE_DU_MAP = reverseMap(DU_ATTRIBUTE_MAP);
-const REVERSE_RU_MAP = reverseMap(RU_ATTRIBUTE_MAP);
 const REVERSE_PANEL_MAP = reverseMap(PANEL_ATTRIBUTE_MAP);
 const REVERSE_SCATTERER_MAP = reverseMap(SCATTERER_ATTRIBUTE_MAP);
 const REVERSE_UE_MAP = reverseMap(UE_ATTRIBUTE_MAP);
@@ -671,7 +652,276 @@ function positionFromLatLon(
   return {
     cartographic: Cesium.Cartographic.fromDegrees(lon, lat, height),
     terrainHeight: 0,
+    needsTerrainSample: true,
   };
+}
+
+async function getSampleableTerrainProvider() {
+  const active = getTerrainProvider();
+  if (canSampleTerrain(active)) return active;
+  const vizBaseUrl = useViewerStore.getState().vizBaseUrl;
+  if (!vizBaseUrl) return undefined;
+  try {
+    return await Cesium.CesiumTerrainProvider.fromUrl(
+      resolveS3ResourceForCesium(Cesium, `${vizBaseUrl}terrain/`) as
+        | string
+        | Cesium.Resource,
+    );
+  } catch (e) {
+    console.warn("[ymlConfigLoader] Terrain provider unavailable:", e);
+    return undefined;
+  }
+}
+
+/**
+ * Sample the map's quantized-mesh terrain for every lat/lon-sourced position
+ * and fill `terrainHeight` (cartographic.height stays the AGL offset).
+ * Positions carrying absolute z (parquet routes, {x,y,z} inputs) are untouched.
+ */
+async function resolveGroundHeights(): Promise<void> {
+  const positions: Position[] = [];
+  for (const ru of radioUnitManager.getAll().values()) {
+    if (ru.position.needsTerrainSample) positions.push(ru.position);
+  }
+  for (const ue of userEquipmentManager.getAll().values()) {
+    for (const wp of ue.waypoints) {
+      if (wp.position.needsTerrainSample) positions.push(wp.position);
+    }
+  }
+  for (const sc of scattererManager.getAll().values()) {
+    for (const p of sc.positions) {
+      if (p.position.needsTerrainSample) positions.push(p.position);
+    }
+  }
+  if (positions.length === 0) return;
+
+  // Without a terrain sample the positions keep height 0, but the pass has
+  // still run: clear the flag so later passes (roof sampling) treat the
+  // height as final.
+  const markTerrainPassDone = () => {
+    for (const p of positions) p.needsTerrainSample = false;
+  };
+
+  const provider = await getSampleableTerrainProvider();
+  if (!provider) {
+    console.warn(
+      "[ymlConfigLoader] No samplable terrain; lat/lon entities keep height 0",
+    );
+    markTerrainPassDone();
+    return;
+  }
+  try {
+    const sampled = await Cesium.sampleTerrainMostDetailed(
+      provider,
+      positions.map((p) => p.cartographic.clone()),
+    );
+    positions.forEach((p, i) => {
+      p.terrainHeight = sampled[i]?.height ?? 0;
+      p.needsTerrainSample = false;
+    });
+    radioUnitManager.setAll(radioUnitManager.getAll());
+    userEquipmentManager.setAll(userEquipmentManager.getAll());
+    scattererManager.setAll(scattererManager.getAll());
+  } catch (e) {
+    console.warn("[ymlConfigLoader] Terrain sampling failed:", e);
+    markTerrainPassDone();
+  }
+}
+
+/** Buildings tileset that YAML RUs are mounted on. */
+const ROOF_TILESET_ID = "gis_exterior";
+
+/** A sampled height counts as a roof only this far (m) above the terrain. */
+const ROOF_MIN_ABOVE_TERRAIN_M = 1.0;
+
+/** Give up on a roof sample after this long (ms); flagged RUs are retried later. */
+const ROOF_SAMPLE_TIMEOUT_MS = 15_000;
+
+/**
+ * Mount YAML RUs on the building roof below them. Each flagged RU position is
+ * sampled by a downward ray against the buildings tileset only (entities and
+ * every other tileset are excluded, so an RU never lands on its own model or
+ * on vegetation). A sample clearly above the terrain is a roof and becomes the
+ * position's `terrainHeight`; otherwise the terrain height is kept. The flag
+ * is cleared either way once the sample completes; on failure or timeout the
+ * terrain heights and flags are kept. RUs whose terrain pass has not run yet
+ * are skipped and keep their flag, so the terrain pass cannot overwrite a
+ * roof; the pass that runs after it mounts them. Does nothing until the
+ * buildings tileset is loaded and shown.
+ */
+export async function sampleRuRoofHeights(): Promise<void> {
+  const viewer = useViewerStore.getState().cesiumViewer;
+  if (!viewer) return;
+  const tilesets = getLoadedTilesets();
+  const exterior = tilesets.get(ROOF_TILESET_ID);
+  if (!exterior || exterior.show === false) return;
+
+  const positions: Position[] = [];
+  for (const ru of radioUnitManager.getAll().values()) {
+    if (ru.position.needsRoofSample && !ru.position.needsTerrainSample) {
+      positions.push(ru.position);
+    }
+  }
+  if (positions.length === 0) return;
+
+  let removeRenderListener: (() => void) | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const objectsToExclude: unknown[] = [...viewer.entities.values];
+    for (const [id, tileset] of tilesets) {
+      if (id !== ROOF_TILESET_ID) objectsToExclude.push(tileset);
+    }
+    const primitives = viewer.scene.primitives;
+    for (let i = 0; i < primitives.length; i++) {
+      const primitive = primitives.get(i);
+      if (
+        primitive instanceof Cesium.Cesium3DTileset &&
+        primitive !== exterior &&
+        !objectsToExclude.includes(primitive)
+      ) {
+        objectsToExclude.push(primitive);
+      }
+    }
+
+    // The sample resolves only after a rendered frame, and its tile loads can
+    // span several ticks; the viewer renders on request only, so request a
+    // render on every tick until the sample settles.
+    const scene = viewer.scene;
+    removeRenderListener = scene.postUpdate.addEventListener(() =>
+      scene.requestRender(),
+    );
+    const pending = scene.sampleHeightMostDetailed(
+      positions.map((p) => {
+        const c = p.cartographic.clone();
+        c.height = 0;
+        return c;
+      }),
+      objectsToExclude,
+    );
+    scene.requestRender();
+    const sampled = await Promise.race([
+      pending,
+      new Promise<null>((resolve) => {
+        timeout = setTimeout(() => resolve(null), ROOF_SAMPLE_TIMEOUT_MS);
+      }),
+    ]);
+    if (sampled === null) {
+      console.warn(
+        `[ymlConfigLoader] Roof sampling timed out after ${ROOF_SAMPLE_TIMEOUT_MS} ms; RUs keep terrain heights`,
+      );
+      return;
+    }
+
+    positions.forEach((p, i) => {
+      const height = sampled[i]?.height;
+      if (
+        height !== undefined &&
+        height - p.terrainHeight > ROOF_MIN_ABOVE_TERRAIN_M
+      ) {
+        p.terrainHeight = height;
+      }
+      p.needsRoofSample = false;
+    });
+    radioUnitManager.setAll(radioUnitManager.getAll());
+  } catch (e) {
+    console.warn(
+      "[ymlConfigLoader] Roof sampling failed; RUs keep terrain heights:",
+      e,
+    );
+  } finally {
+    clearTimeout(timeout);
+    removeRenderListener?.();
+  }
+}
+
+tilesetLoaded.addEventListener((id) => {
+  if (id !== ROOF_TILESET_ID) return;
+  void sampleRuRoofHeights().catch((e) => {
+    console.warn("[ymlConfigLoader] Roof sampling failed:", e);
+  });
+});
+
+/**
+ * Key for a ground point: lat/lon (radians) rounded to 1e-7 degrees, about
+ * 1 cm. Points with the same key share one sampled ground height.
+ */
+export function groundPointKey(lon: number, lat: number): string {
+  return `${Cesium.Math.toDegrees(lat).toFixed(7)}|${Cesium.Math.toDegrees(lon).toFixed(7)}`;
+}
+
+/**
+ * Ground heights by `${terrainKey}|${groundPointKey}`. Entries hold the
+ * pending or resolved sample so concurrent callers share one request; failed
+ * samples are removed so a later call retries them.
+ */
+const groundHeightCache = new Map<string, Promise<number | undefined>>();
+
+/** Drop every cached ground height. */
+export function clearGroundHeightCache(): void {
+  groundHeightCache.clear();
+}
+
+/**
+ * Sample the globe terrain under each point and return its height above the
+ * WGS84 ellipsoid in metres, in input order (`undefined` where no terrain is
+ * available or sampling fails). lon/lat are in radians. Results are cached
+ * per terrain source (the viz base URL the terrain is loaded from), and only
+ * points missing from the cache are sampled, in one de-duplicated batch.
+ */
+export async function sampleGroundHeights(
+  points: { lon: number; lat: number }[],
+): Promise<(number | undefined)[]> {
+  const terrainKey = useViewerStore.getState().vizBaseUrl ?? "";
+  const cacheKeys = points.map(
+    (p) => `${terrainKey}|${groundPointKey(p.lon, p.lat)}`,
+  );
+
+  const missing = new Map<string, { lon: number; lat: number }>();
+  cacheKeys.forEach((key, i) => {
+    if (!groundHeightCache.has(key) && !missing.has(key)) {
+      missing.set(key, points[i]);
+    }
+  });
+
+  if (missing.size > 0) {
+    const keys = [...missing.keys()];
+    const batch = (async (): Promise<(number | undefined)[]> => {
+      const provider = await getSampleableTerrainProvider();
+      if (!provider) {
+        console.warn(
+          "[ymlConfigLoader] No samplable terrain; ground heights unavailable",
+        );
+        return keys.map(() => undefined);
+      }
+      try {
+        const sampled = await Cesium.sampleTerrainMostDetailed(
+          provider,
+          [...missing.values()].map(
+            (p) => new Cesium.Cartographic(p.lon, p.lat, 0),
+          ),
+        );
+        return keys.map((_, i) => {
+          const h = sampled[i]?.height;
+          return Number.isFinite(h) ? h : undefined;
+        });
+      } catch (e) {
+        console.warn("[ymlConfigLoader] Ground height sampling failed:", e);
+        return keys.map(() => undefined);
+      }
+    })();
+
+    keys.forEach((key, i) => {
+      const entry = batch.then((heights) => heights[i]);
+      groundHeightCache.set(key, entry);
+      void entry.then((h) => {
+        if (h === undefined && groundHeightCache.get(key) === entry) {
+          groundHeightCache.delete(key);
+        }
+      });
+    });
+  }
+
+  return Promise.all(cacheKeys.map((key) => groundHeightCache.get(key)!));
 }
 
 /**
@@ -801,59 +1051,6 @@ function applyPanelUpdates(
 // ============================================================================
 
 /**
- * Create DistributedUnit entities from YML config
- */
-function createDistributedUnits(
-  config: YmlSimConfig,
-): Map<number, DistributedUnit> {
-  const duMap = new Map<number, DistributedUnit>();
-  const duConfig = config.DUs;
-  if (!duConfig?.add) return duMap;
-
-  for (const entry of duConfig.add) {
-    const raw =
-      entry.pos ?? (entry as YmlDUAdd & { position?: unknown }).position;
-    const pos = raw
-      ? unwrapNestedPos(raw as Record<string, unknown>)
-      : { x: 0, y: 0, z: 0 };
-
-    // Support both local (x/y/z) and geographic (lat/lon) position formats
-    let position: Position;
-    if ("lat" in pos && "lon" in pos) {
-      const p = pos as {
-        lat: number;
-        lon: number;
-        alt?: number;
-        height?: number;
-      };
-      position = positionFromLatLon(p.lat, p.lon, p.alt ?? p.height ?? 0);
-    } else {
-      const p = pos as { x?: number; y?: number; z?: number };
-      position = positionFromLocal(
-        Number(p.x ?? 0),
-        Number(p.y ?? 0),
-        Number(p.z ?? 0),
-      );
-    }
-
-    const du: DistributedUnit = {
-      id: entry.id,
-      position,
-      ...DEFAULT_DISTRIBUTED_UNIT_PROPERTIES,
-    };
-    duMap.set(du.id, du);
-  }
-
-  applyUpdates(duMap, duConfig.update, DU_ATTRIBUTE_MAP);
-
-  for (const du of duMap.values()) {
-    du.subcarrierSpacing = normalizeDuSubcarrierSpacingHz(du.subcarrierSpacing);
-  }
-
-  return duMap;
-}
-
-/**
  * Create Panel entities from YML config
  */
 function createPanels(config: YmlSimConfig): Map<number, Panel> {
@@ -902,6 +1099,8 @@ function createRadioUnits(config: YmlSimConfig): Map<number, RadioUnit> {
         Number(p.lon ?? 0),
         Number(p.alt ?? p.height ?? 0),
       );
+      // Mounted on the highest roof below, once the buildings are loaded.
+      position.needsRoofSample = true;
     } else {
       const p = pos as { x?: number; y?: number; z?: number };
       position = positionFromLocal(
@@ -951,9 +1150,9 @@ function buildScenarioParams(
 
   for (const entry of scenarioConfig.update) {
     for (const [ymlKey, value] of Object.entries(entry.attributes)) {
-      // Handle sim_is_full → simulationMode specially (boolean → enum)
-      if (ymlKey === "sim_is_full") {
-        params.simulationMode = value ? "Slots" : "Duration";
+      // Handle sim_simulation_mode → simulationMode specially (number → enum)
+      if (ymlKey === "sim_simulation_mode") {
+        params.simulationMode = Number(value) === 1 ? "Slots" : "Duration";
         continue;
       }
 
@@ -970,8 +1169,8 @@ function buildScenarioParams(
 /**
  * Generate TimeInfo[] from the Scenario section of a YML config.
  *
- * If sim_is_full is true  → # of samples = sim_slots_per_batch × sim_batches
- * If sim_is_full is false → # of samples = sim_duration / sim_interval
+ * If sim_simulation_mode is 1 → # of samples = sim_slots_per_batch × sim_batches
+ * If sim_simulation_mode is 0 → # of samples = sim_duration / sim_interval
  *
  * Returns null when the required attributes are missing.
  */
@@ -987,12 +1186,12 @@ function generateTimeIndices(config: YmlSimConfig): TimeInfo[] | null {
     }
   }
 
-  const isFull: boolean = !!attrs["sim_is_full"];
+  const simulationMode = Number(attrs["sim_simulation_mode"] ?? 0);
 
   let numSamples: number;
   let slotsPerBatch: number;
 
-  if (isFull) {
+  if (simulationMode === 1) {
     slotsPerBatch = Number(attrs["sim_slots_per_batch"] ?? 0);
     const batches = Number(attrs["sim_batches"] ?? 0);
     if (slotsPerBatch <= 0 || batches <= 0) return null;
@@ -1170,7 +1369,8 @@ export function clearAllEntities(): void {
     _syncTimer = null;
   }
   try {
-    distributedUnitManager.clear();
+    // An open waypoint edit belongs to a UE that is about to go away.
+    useViewerStore.getState().cancelWaypoints();
     panelManager.clear();
     radioUnitManager.clear();
     userEquipmentManager.clear();
@@ -1217,12 +1417,7 @@ export function ymlConfigUsesProjectedPositions(yamlContent: string): boolean {
   }
   const sim = (config as any)?.sim;
   if (!sim || typeof sim !== "object") return false;
-  const groups = [
-    "Distributed_units",
-    "Radio_units",
-    "User_equipments",
-    "Scatterers",
-  ];
+  const groups = ["Radio_units", "User_equipments", "Scatterers"];
   for (const group of groups) {
     const entities = sim[group];
     if (!entities || typeof entities !== "object") continue;
@@ -1268,7 +1463,6 @@ export async function prefetchSceneMetadataFromYmlConfig(
 }
 
 export function applyYmlConfig(yamlContent: string): {
-  distributedUnits: number;
   panels: number;
   radioUnits: number;
   userEquipments: number;
@@ -1343,8 +1537,9 @@ export function applyYmlConfig(yamlContent: string): {
     const sim = config.sim;
     const gis = config.gis;
 
-    // 2. Clear all existing entities
-    distributedUnitManager.clear();
+    // 2. Clear all existing entities. Drop any open waypoint edit first: a
+    // reloaded UE with the same id must not receive the old edit on Done.
+    useViewerStore.getState().cancelWaypoints();
     panelManager.clear();
     radioUnitManager.clear();
     userEquipmentManager.clear();
@@ -1358,7 +1553,6 @@ export function applyYmlConfig(yamlContent: string): {
       setYmlTimeData(null);
 
       return {
-        distributedUnits: 0,
         panels: 0,
         radioUnits: 0,
         userEquipments: 0,
@@ -1369,7 +1563,6 @@ export function applyYmlConfig(yamlContent: string): {
     }
 
     // 3. Create entities from YML config
-    const duMap = createDistributedUnits(sim);
     const panelMap = createPanels(sim);
     const ruMap = createRadioUnits(sim);
     const ueMap = createUserEquipments(sim);
@@ -1390,7 +1583,6 @@ export function applyYmlConfig(yamlContent: string): {
     setYmlTimeData(timeData);
 
     // 6. Populate managers (triggers layer subscriptions → visualization)
-    if (duMap.size > 0) distributedUnitManager.setAll(duMap);
     if (panelMap.size > 0) panelManager.setAll(panelMap);
     if (ruMap.size > 0) radioUnitManager.setAll(ruMap);
     if (ueMap.size > 0) userEquipmentManager.setAll(ueMap);
@@ -1414,7 +1606,6 @@ export function applyYmlConfig(yamlContent: string): {
     }
 
     return {
-      distributedUnits: duMap.size,
       panels: panelMap.size,
       radioUnits: ruMap.size,
       userEquipments: ueMap.size,
@@ -1430,7 +1621,7 @@ export function applyYmlConfig(yamlContent: string): {
 /**
  * Resolve the scene CRS then apply a YAML config (entities + GIS tiles). A
  * prefetch failure is only fatal when the YAML has projected (x/y/z) positions
- * that depend on the CRS. This never touches the MinIO/Iceberg connection or the
+ * that depend on the CRS. This never touches the S3/Iceberg connection or the
  * Settings-pane fields — importing a YAML only loads the map.
  */
 export async function applyYmlContent(yamlContent: string): Promise<void> {
@@ -1448,20 +1639,25 @@ export async function applyYmlContent(yamlContent: string): Promise<void> {
     );
   }
   applyYmlConfig(yamlContent);
+  await resolveGroundHeights();
+  void sampleRuRoofHeights().catch((e) => {
+    console.warn("[ymlConfigLoader] Roof sampling failed:", e);
+  });
 }
 
 /**
- * Apply a sim's YAML (map/scene/CRS) and load its telemetry from MinIO — the
- * same effect as clicking "Load" in the Settings pane. `database` is the sim_id
- * / Iceberg namespace whose tables should be loaded; `yaml`, when provided,
- * supplies the map/scene applied before the database entities are loaded.
+ * Apply a sim's YAML (map/scene/CRS) and load its simulation results from
+ * S3 — the same effect as clicking "Load" in the Settings pane. `database`
+ * is the sim_id / Iceberg namespace whose tables should be loaded; `yaml`, when
+ * provided, supplies the map/scene applied before the database entities are
+ * loaded.
  */
 export async function applyAndLoadSimulation(
   database: string,
   yaml?: string | null,
 ): Promise<void> {
-  minioClient.setCurrentDatabase(database);
-  useViewerStore.getState().setDataSourceType("minio");
+  s3Client.setCurrentDatabase(database);
+  useViewerStore.getState().setDataSourceType("s3");
   if (!databaseManager.isReady()) {
     throw new Error("DatabaseManager not ready");
   }
@@ -1469,9 +1665,10 @@ export async function applyAndLoadSimulation(
   try {
     if (yaml) await applyYmlContent(yaml);
 
+    // A reloaded UE with the same id must not receive an open edit on Done.
+    useViewerStore.getState().cancelWaypoints();
     databaseManager.clearAll();
     radioUnitManager.clear();
-    distributedUnitManager.clear();
     scattererManager.clear();
     userEquipmentManager.clear();
 
@@ -1494,24 +1691,15 @@ export async function applyAndLoadSimulation(
 
 const LOCAL_STORAGE_KEY = "yml-editor-content";
 
-const DU_EXPORT_ATTRS: Array<[keyof DistributedUnit, string]> = [
-  ["fftSize", "aerial_du_fft_size"],
-  ["maxChannelBandwidth", "aerial_du_max_channel_bandwidth"],
-  ["numAntennas", "aerial_du_num_antennas"],
-  ["referenceFreq", "aerial_du_reference_freq"],
-  ["subcarrierSpacing", "aerial_du_subcarrier_spacing"],
-];
-
 const RU_EXPORT_ATTRS: Array<[keyof RadioUnit, string]> = [
   ["carrierFreqMHz", "aerial_gnb_carrier_freq"],
-  ["duId", "aerial_gnb_du_id"],
-  ["duManualAssign", "aerial_gnb_du_manual_assign"],
+  ["fftSize", "aerial_gnb_fft_size"],
+  ["subcarrierSpacingKHz", "aerial_gnb_subcarrier_spacing"],
   ["height", "aerial_gnb_height"],
   ["mechAzimuth", "aerial_gnb_mech_azimuth"],
   ["mechTilt", "aerial_gnb_mech_tilt"],
   ["panelType", "aerial_gnb_panel_type"],
   ["radiatedPower", "aerial_gnb_radiated_power"],
-  ["enableRays", "aerial_gnb_enable_rays"],
 ];
 
 const SCENARIO_EXPORT_DEFAULTS: Partial<ScenarioParams> = {
@@ -1526,11 +1714,28 @@ const SCENARIO_EXPORT_DEFAULTS: Partial<ScenarioParams> = {
   enableDynamicScattering: false,
   maxNumVehicles: 0,
   slotsPerBatch: 1,
+  samplesPerSlot: 1,
   batches: 1,
 };
 
-function duSubcarrierSpacingKhzForYml(value: number): number {
-  return roundForYml(normalizeDuSubcarrierSpacingHz(value) / 1000);
+const SCENARIO_TIMELINE_YML_KEYS = new Set([
+  "sim_duration",
+  "sim_interval",
+  "sim_slots_per_batch",
+  "sim_samples_per_slot",
+  "sim_batches",
+]);
+
+function positiveNumberOrDefault(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function positiveIntegerOrDefault(value: number, fallback: number): number {
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function samplesPerSlotOrDefault(value: number): number {
+  return value === 14 ? 14 : 1;
 }
 
 function scenarioValueIsDefault<K extends keyof ScenarioParams>(
@@ -1561,6 +1766,7 @@ function serializeRadioUnit(
   const attrs: Record<string, any> = cloneYamlValue(
     existingUpdate?.attributes ?? {},
   );
+  delete attrs.aerial_gnb_enable_rays;
 
   for (const [entityKey, ymlKey] of RU_EXPORT_ATTRS) {
     let value = (ru as any)[entityKey];
@@ -1571,14 +1777,8 @@ function serializeRadioUnit(
     }
     if (value === undefined) continue;
 
-    // Keep client-style YAML lean: do not add UI-only default attributes to
-    // existing client entries unless they were already present or changed.
-    if (
-      !hasOwn(attrs, ymlKey) &&
-      ((entityKey === "enableRays" &&
-        value === DEFAULT_RADIO_UNIT_PROPERTIES.enableRays) ||
-        (entityKey === "cellId" && value === ru.id))
-    ) {
+    // Keep client-style YAML lean: do not add the implicit cell ID.
+    if (!hasOwn(attrs, ymlKey) && entityKey === "cellId" && value === ru.id) {
       continue;
     }
     attrs[ymlKey] = value;
@@ -1589,44 +1789,6 @@ function serializeRadioUnit(
     update: {
       attributes: attrs,
       ids: idsForSerializedEntity(existingUpdate, ru.id),
-    },
-  };
-}
-
-/**
- * Serialise a DistributedUnit into YML add + update entries.
- * Unchanged imported positions keep their original YAML shape; new or moved
- * DUs use AODT-style `position.pos` with geographic coordinates.
- */
-function serializeDistributedUnit(
-  du: DistributedUnit,
-  existingSection?: {
-    add?: Array<Record<string, unknown>>;
-    update?: YmlUpdateEntry[];
-  },
-): {
-  add: YmlDUAdd;
-  update: YmlUpdateEntry;
-} {
-  const existingAdd = existingAddForId(existingSection, du.id);
-  const existingUpdate = existingUpdateForId(existingSection, du.id);
-  const attrs: Record<string, any> = cloneYamlValue(
-    existingUpdate?.attributes ?? {},
-  );
-
-  for (const [entityKey, ymlKey] of DU_EXPORT_ATTRS) {
-    let value = (du as any)[entityKey];
-    if (entityKey === "subcarrierSpacing") {
-      value = duSubcarrierSpacingKhzForYml(Number(value));
-    }
-    setAttr(attrs, ymlKey, value);
-  }
-
-  return {
-    add: serializePositionAdd<YmlDUAdd>(du.id, du.position, existingAdd),
-    update: {
-      attributes: attrs,
-      ids: idsForSerializedEntity(existingUpdate, du.id),
     },
   };
 }
@@ -1833,6 +1995,7 @@ function serializeScenarioParams(
     const key = entityKey as keyof ScenarioParams;
     const value = params[key];
     if (value === undefined) continue;
+    if (SCENARIO_TIMELINE_YML_KEYS.has(ymlKey)) continue;
     if (
       hasOwn(attrs, ymlKey) ||
       (!hasExistingUpdate && !scenarioValueIsDefault(key, value))
@@ -1841,12 +2004,24 @@ function serializeScenarioParams(
     }
   }
 
-  // sim_is_full is handled specially (simulationMode → boolean)
-  if (
-    hasOwn(attrs, "sim_is_full") ||
-    (!hasExistingUpdate && params.simulationMode !== "Duration")
-  ) {
-    attrs["sim_is_full"] = params.simulationMode === "Slots";
+  // simulationMode is encoded numerically. Never preserve a cloned legacy key.
+  delete attrs["sim_is_full"];
+  for (const key of SCENARIO_TIMELINE_YML_KEYS) delete attrs[key];
+  attrs["sim_batches"] = positiveIntegerOrDefault(params.batches, 1);
+
+  if (params.simulationMode === "Slots") {
+    attrs["sim_simulation_mode"] = 1;
+    attrs["sim_slots_per_batch"] = positiveIntegerOrDefault(
+      params.slotsPerBatch,
+      1,
+    );
+    attrs["sim_samples_per_slot"] = samplesPerSlotOrDefault(
+      params.samplesPerSlot,
+    );
+  } else {
+    attrs["sim_simulation_mode"] = 0;
+    attrs["sim_duration"] = positiveNumberOrDefault(params.duration, 1.0);
+    attrs["sim_interval"] = positiveNumberOrDefault(params.interval, 1.0);
   }
 
   if (Object.keys(attrs).length === 0) return null;
@@ -1875,7 +2050,6 @@ export function serializeToYml(): string {
   }
 
   // 2. Read current entity state from managers
-  const dus = distributedUnitManager.getAll();
   const panels = panelManager.getAll();
   const rus = radioUnitManager.getAll();
   const ues = userEquipmentManager.getAll();
@@ -1887,25 +2061,6 @@ export function serializeToYml(): string {
   const existingSim: Record<string, any> = (existingConfig.sim as any) ?? {};
   const sim: Record<string, any> = { ...existingSim };
   const gis: Record<string, any> = { ...(existingConfig.gis ?? {}) };
-
-  // DUs — merge into existing (keeps `asset` etc.)
-  const existingDuSection = existingSim.DUs as Record<string, any> | undefined;
-  if (dus.size > 0) {
-    const adds: YmlDUAdd[] = [];
-    const updates: YmlUpdateEntry[] = [];
-    for (const du of dus.values()) {
-      const s = serializeDistributedUnit(du, existingDuSection);
-      adds.push(s.add);
-      if (Object.keys(s.update.attributes).length > 0) updates.push(s.update);
-    }
-    sim.DUs = { ...(existingDuSection ?? {}), add: adds };
-    if (updates.length > 0) sim.DUs.update = updates;
-    else delete sim.DUs.update;
-  } else {
-    const preserved = sectionMetadataOnly(existingDuSection);
-    if (preserved) sim.DUs = preserved;
-    else delete sim.DUs;
-  }
 
   // Panels
   const existingPanelSection = existingSim.Panels as
@@ -2123,7 +2278,6 @@ export function initEntitySync(): void {
   if (_syncSubscriptionsInitialized) return;
   _syncSubscriptionsInitialized = true;
 
-  distributedUnitManager.subscribe(() => debouncedSync());
   panelManager.subscribe(() => debouncedSync());
   radioUnitManager.subscribe(() => debouncedSync());
   userEquipmentManager.subscribe(() => debouncedSync());

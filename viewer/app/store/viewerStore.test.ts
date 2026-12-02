@@ -79,12 +79,12 @@ describe("viewerStore", () => {
 
     it("should merge saved tileset configs with GIS-built tilesets", () => {
       localStorage.setItem(
-        "minio_settings",
+        "s3_settings",
         JSON.stringify({
           s3Endpoint: "http://example.com:9000",
           catalogUri: "",
           s3BucketName: "warehouse",
-          s3Provider: "minio",
+          s3Provider: "s3compatible",
         }),
       );
       localStorage.setItem("gis_scene_url", "gis_samples_v6/tokyo_flat");

@@ -9,6 +9,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createObjectSlice } from "./objectSlice";
 import type { ObjectSlice } from "./objectSlice";
+import { userEquipmentManager } from "~/managers/userEquipmentManager";
 
 // Mock the dependencies
 vi.mock("@/services/cesium", () => ({
@@ -37,6 +38,7 @@ vi.mock("~/managers/userEquipmentManager", () => ({
   userEquipmentManager: {
     get: vi.fn(),
     setWaypoints: vi.fn(),
+    isProcedural: vi.fn(() => false),
   },
 }));
 
@@ -350,6 +352,38 @@ describe("objectSlice", () => {
         spawnZoneCreationPoints: [],
         editingSpawnZone: false,
       });
+    });
+  });
+
+  describe("commitWaypoints", () => {
+    const editing = (points: unknown[]) =>
+      mockGet.mockReturnValue({
+        waypointEditingId: 7,
+        waypointEditingPoints: points,
+      });
+
+    it("leaves edit mode without saving when the UE became procedural", () => {
+      editing([]);
+      vi.mocked(userEquipmentManager.isProcedural).mockReturnValueOnce(true);
+
+      slice.commitWaypoints();
+
+      expect(userEquipmentManager.setWaypoints).not.toHaveBeenCalled();
+      expect(mockSet).toHaveBeenCalledWith({
+        waypointEditingId: null,
+        waypointEditingPoints: [],
+        creatingEntityType: null,
+        addingObject: false,
+      });
+    });
+
+    it("keeps edit mode open for an empty manual edit", () => {
+      editing([]);
+
+      slice.commitWaypoints();
+
+      expect(userEquipmentManager.setWaypoints).not.toHaveBeenCalled();
+      expect(mockSet).not.toHaveBeenCalled();
     });
   });
 });

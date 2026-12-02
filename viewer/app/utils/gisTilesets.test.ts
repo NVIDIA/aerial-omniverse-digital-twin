@@ -22,13 +22,13 @@ describe("gisTilesets", () => {
 
   it("builds tileset URLs from endpoint and scene path (default bucket segment)", () => {
     const configs = buildGisTilesetConfigs(
-      "http://minio.example.local:9020",
+      "http://s3.example.local:9020",
       "gis_samples_v6/tokyo_flat",
     );
     expect(configs).toHaveLength(3);
     const exterior = configs.find((c) => c.id === "gis_exterior");
     expect(exterior?.url).toBe(
-      "http://minio.example.local:9020/warehouse/gis_samples_v6/tokyo_flat/viz/tiles/exterior/tileset.json",
+      "http://s3.example.local:9020/warehouse/gis_samples_v6/tokyo_flat/viz/tiles/exterior/tileset.json",
     );
     expect(exterior?.name).toBe("Exterior");
     const veg = configs.find((c) => c.id === "gis_vegetation");
@@ -55,7 +55,7 @@ describe("gisTilesets", () => {
     );
   });
 
-  it("matches MinIO layout: http://host:port/warehouse/dataset/viz/tiles/layer/tileset.json", () => {
+  it("matches S3 layout: http://host:port/warehouse/dataset/viz/tiles/layer/tileset.json", () => {
     const u = buildGisTilesetConfigs(
       "http://10.152.138.172:9002",
       "gis_samples_v6/tokyo_flat",
@@ -103,9 +103,9 @@ describe("gisTilesets", () => {
     expect(buildGisTilesetConfigsFromStorage()).toEqual([]);
   });
 
-  it("buildGisTilesetConfigsFromStorage reads minio_settings s3BucketName for URL path", () => {
+  it("buildGisTilesetConfigsFromStorage reads s3_settings s3BucketName for URL path", () => {
     localStorage.setItem(
-      "minio_settings",
+      "s3_settings",
       JSON.stringify({
         s3Endpoint: "http://h:1",
         catalogUri: "",
@@ -121,7 +121,7 @@ describe("gisTilesets", () => {
 
   it("buildGisTilesetConfigsFromStorage still builds when s3BucketName is empty", () => {
     localStorage.setItem(
-      "minio_settings",
+      "s3_settings",
       JSON.stringify({ s3Endpoint: "http://h:1", s3BucketName: "" }),
     );
     localStorage.setItem(GIS_SCENE_URL_STORAGE_KEY, "scene/path");

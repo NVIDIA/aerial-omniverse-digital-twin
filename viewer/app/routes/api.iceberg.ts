@@ -6,6 +6,11 @@
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { createRequire } from "node:module";
 import {
+  SqlFilterError,
+  buildColumnList,
+  validateWhereExpression,
+} from "@/utils/sqlFilter";
+import {
   GlueClient,
   GetDatabasesCommand,
   GetTableCommand,
@@ -59,6 +64,11 @@ interface IcebergRequest {
   limit?: number;
   /** Caps raypath rows; takes precedence over `limit`. */
   rayBudget?: number;
+  /**
+   * With `rayBudget`: keep only this fraction (0, 1) of the matching rays,
+   * picked in the same order as the budget. `rayBudget` still caps the count.
+   */
+  rayFraction?: number;
 }
 
 interface SelectQueryOptions {
@@ -66,6 +76,7 @@ interface SelectQueryOptions {
   whereClause: string;
   limit?: number | null;
   rayBudget?: number | null;
+  rayFraction?: number | null;
 }
 
 type RayPowerMode = "amplitude" | "none";
@@ -91,6 +102,13 @@ function buildSelectSql(
     opts.rayBudget != null
       ? Math.max(0, Math.floor(Number(opts.rayBudget)))
       : null;
+  const rayFraction =
+    opts.rayFraction != null &&
+    Number.isFinite(Number(opts.rayFraction)) &&
+    Number(opts.rayFraction) > 0 &&
+    Number(opts.rayFraction) < 1
+      ? Number(opts.rayFraction)
+      : null;
   const limit =
     rayBudget != null
       ? null
@@ -110,21 +128,36 @@ function buildSelectSql(
       `SELECT *, ` +
       `ROW_NUMBER() OVER (PARTITION BY ue_id, time_idx ${rankOrder}) AS _ray_rank, ` +
       `DENSE_RANK() OVER (ORDER BY ue_id) AS _ue_ord, ` +
-      `DENSE_RANK() OVER (ORDER BY time_idx) AS _t_ord ` +
+      `DENSE_RANK() OVER (ORDER BY time_idx) AS _t_ord, ` +
+      `COUNT(*) OVER () AS _ray_total ` +
       `FROM filtered` +
       `), ordered AS (` +
       `SELECT *, ` +
       `ROW_NUMBER() OVER (ORDER BY _ray_rank, _ue_ord, _t_ord) AS _budget_ord ` +
       `FROM ranked` +
       `) ` +
-      `SELECT * EXCLUDE (_power, _ray_rank, _ue_ord, _t_ord, _budget_ord) ` +
+      `SELECT * EXCLUDE (_power, _ray_rank, _ue_ord, _t_ord, _ray_total, _budget_ord) ` +
       `FROM ordered ` +
       `WHERE _budget_ord <= ${rayBudget} ` +
+      (rayFraction != null
+        ? `AND _budget_ord <= CEIL(_ray_total * ${rayFraction}) `
+        : "") +
       `ORDER BY _budget_ord`
     );
   }
 
   const limitClause = limit != null ? ` LIMIT ${limit}` : "";
+  if (rayFraction != null) {
+    // No ranking columns to order by: keep the first `rayFraction` of the
+    // matching rows, still within `limit`.
+    return (
+      `SELECT * EXCLUDE (_row_ord, _row_total) FROM (` +
+      `SELECT ${columns}, ROW_NUMBER() OVER () AS _row_ord, ` +
+      `COUNT(*) OVER () AS _row_total ` +
+      `FROM ${fromExpr}${whereClause}` +
+      `) WHERE _row_ord <= CEIL(_row_total * ${rayFraction})${limitClause}`
+    );
+  }
   return `SELECT ${columns} FROM ${fromExpr}${whereClause}${limitClause}`;
 }
 
@@ -143,6 +176,7 @@ async function querySqlWithRayBudgetFallback(
             whereClause: selectOpts.whereClause,
             limit: Math.max(0, Math.floor(Number(selectOpts.rayBudget))),
             rayBudget: null,
+            rayFraction: selectOpts.rayFraction,
           })
         : buildSelectSql(fromExpr, { ...selectOpts, powerMode }),
     );
@@ -169,6 +203,15 @@ async function querySqlWithRayBudgetFallback(
 
   return run(null);
 }
+
+/**
+ * Rows a `queryTable` request may materialize when the client sends neither
+ * `limit` nor `rayBudget`. DuckDB results become JS objects (plus a serialized
+ * copy), so an unbounded scan of a per-ray table takes the whole viewer process
+ * down with a heap OOM (NVBug 6861526). An explicit `limit` or `rayBudget`
+ * bypasses the cap.
+ */
+const MAX_UNBOUNDED_ROWS = 100_000;
 
 // ============================================================
 // DuckDB Module Management (lazy-loaded, cached)
@@ -297,7 +340,7 @@ function escapeSqlString(value: string): string {
 /**
  * Build s3:// glob patterns for the common layout:
  *   s3://<bucket>/<namespace>/<table>/data/*.parquet
- * (matches files visible in MinIO console like …/ues/data/ues.parquet)
+ * (matches files visible in the S3 WebUI like …/ues/data/ues.parquet)
  */
 function s3BucketNamespaceTableDataPatterns(
   s3BucketName: string | undefined,
@@ -421,7 +464,7 @@ function createGlueClient(req: IcebergRequest): GlueClient {
   return new GlueClient({
     region,
     // Avoid global AWS endpoint_url / AWS_ENDPOINT_URL settings meant for
-    // MinIO from redirecting Glue API calls to an S3-compatible endpoint.
+    // the local S3 service from redirecting Glue API calls to an S3-compatible endpoint.
     endpoint: resolveGlueEndpoint(region),
     ...(ak && sk
       ? { credentials: { accessKeyId: ak, secretAccessKey: sk } }
@@ -802,6 +845,21 @@ async function handleQueryTable(req: IcebergRequest) {
     );
   }
 
+  try {
+    buildColumnList(req.columns);
+    if (req.where != null) {
+      if (typeof req.where !== "string") {
+        throw new SqlFilterError("where must be a string");
+      }
+      validateWhereExpression(req.where);
+    }
+  } catch (error) {
+    if (error instanceof SqlFilterError) {
+      return Response.json({ error: error.message }, { status: 400 });
+    }
+    throw error;
+  }
+
   let tableMetadata: any;
   try {
     tableMetadata = await loadIcebergTableMetadata(req);
@@ -879,8 +937,8 @@ async function executeDuckDbIcebergQuery(
       await runSQL(db, "SET s3_use_ssl=false;");
       await runSQL(db, "SET s3_url_style='path';");
     } else {
-      // DuckDB settings persist on the cached in-memory DB. Reset MinIO-specific
-      // S3 settings before querying real AWS S3.
+      // DuckDB settings persist on the cached in-memory DB. Reset S3-compatible
+      // endpoint settings before querying real AWS S3.
       for (const setting of ["s3_endpoint", "s3_use_ssl", "s3_url_style"]) {
         try {
           await runSQL(db, `RESET ${setting};`);
@@ -902,14 +960,24 @@ async function executeDuckDbIcebergQuery(
       // Ignore if already set or not supported
     }
 
-    const columns =
-      req.columns && req.columns.length > 0 ? req.columns.join(", ") : "*";
-    const whereClause = req.where ? ` WHERE ${req.where}` : "";
+    const columns = buildColumnList(req.columns);
+    const whereClause = req.where
+      ? ` WHERE ${validateWhereExpression(req.where)}`
+      : "";
+    // A non-positive budget is no budget: buildSelectSql drops `limit` for any
+    // non-null rayBudget, so it must be null here to keep the query bounded.
+    const rayBudget =
+      req.rayBudget != null && Math.floor(Number(req.rayBudget)) > 0
+        ? Math.floor(Number(req.rayBudget))
+        : null;
+    const unbounded = req.limit == null && rayBudget == null;
     const selectOpts: SelectQueryOptions = {
       columns,
       whereClause,
-      limit: req.limit,
-      rayBudget: req.rayBudget,
+      // +1 so an over-cap result is rejected below instead of silently truncated.
+      limit: unbounded ? MAX_UNBOUNDED_ROWS + 1 : req.limit,
+      rayBudget,
+      rayFraction: req.rayFraction ?? null,
     };
 
     let rows: any[];
@@ -972,6 +1040,15 @@ async function executeDuckDbIcebergQuery(
     }
 
     // Fallback is triggered only when the preferred path produced no rows
+
+    if (unbounded && rows.length > MAX_UNBOUNDED_ROWS) {
+      return Response.json(
+        {
+          error: `Query returned more than ${MAX_UNBOUNDED_ROWS} rows; pass "limit" or "rayBudget" to bound the result`,
+        },
+        { status: 413 },
+      );
+    }
 
     const serializedRows = serializeForJSON(rows);
 

@@ -1,0 +1,165 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+db:
+  db_author: aerial
+  db_host: clickhouse
+  db_port: 9000
+  opt_in_tables:
+  - cirs
+  opt_in_tables_options:
+    raypaths: full
+  parquet_export:
+    compression: zstd
+    iceberg:
+      catalog_name: default
+      catalog_type: rest
+      catalog_uri: http://nessie:19120/iceberg
+      nessie_ref: main
+    max_workers: 2
+    s3_configs:
+    - access_key: ''
+      bucket: aerial-data
+      endpoint_url: http://local-s3:9000
+      nodes:
+      - node1
+      provider: s3compatible
+      region: us-east-1
+      secret_key: ''
+      use_ssl: false
+    timesteps_per_file: 5
+    verify_exports: true
+  s3_config:
+    access_key: ''
+    bucket: aerial-data
+    endpoint_url: http://local-s3:9000
+    provider: s3compatible
+    region: us-east-1
+    secret_key: ''
+  sim_id: isac_sim_db
+gis:
+  scene:
+    scene_url: test_data/maps/tokyo
+  vegetation:
+    active: false
+    geojson: []
+  spawn_zone:
+    points_ccw:
+    - lat: 35.65208955532301
+      lon: 139.73771553517537
+    - lat: 35.651698300608984
+      lon: 139.74019804960164
+    - lat: 35.652713487698044
+      lon: 139.74054614447226
+    - lat: 35.65300162552199
+      lon: 139.73795102217875
+sim:
+  Materials:
+    default: test_data/assets/materials.json
+  Panels:
+    add:
+    - id: 1
+    - id: 2
+    default: test_data/assets/panel.json
+    update:
+    - attributes:
+        antenna_names:
+        - isotropic
+        - isotropic
+        - isotropic
+        - isotropic
+        antenna_roll_angle_first_polz_degree: 0
+        antenna_roll_angle_second_polz_degree: 90
+        antenna_spacing_horz_mm: 41.63784
+        antenna_spacing_vert_mm: 41.63784
+        dual_polarized: true
+        num_loc_antenna_horz: 2
+        num_loc_antenna_vert: 1
+        reference_freq_mhz: 3600
+      ids:
+      - 1
+    - attributes:
+        antenna_names:
+        - infinitesimal_dipole
+        - infinitesimal_dipole
+        - infinitesimal_dipole
+        - infinitesimal_dipole
+        antenna_roll_angle_first_polz_degree: 0
+        antenna_roll_angle_second_polz_degree: 90
+        antenna_spacing_horz_mm: 41.63784
+        antenna_spacing_vert_mm: 41.63784
+        dual_polarized: true
+        num_loc_antenna_horz: 2
+        num_loc_antenna_vert: 1
+        reference_freq_mhz: 3600
+      ids:
+      - 2
+  RUs:
+    default: test_data/assets/gnb.json
+    add:
+    - id: 0
+      position:
+        pos:
+          lat: 35.65188673944603
+          lon: 139.7398404590853
+    update:
+    - attributes:
+        aerial_gnb_carrier_freq: 3600
+        aerial_gnb_fft_size: 4096
+        aerial_gnb_subcarrier_spacing: 30
+        aerial_gnb_height: 2.5
+        aerial_gnb_mech_azimuth: 0
+        aerial_gnb_mech_tilt: 0
+        aerial_gnb_panel_type: 2
+        aerial_gnb_radiated_power: 43
+      ids:
+      - 0
+  Scatterers:
+    default: test_data/assets/car_small.json
+  Scenario:
+    default: test_data/assets/scenario.json
+    update:
+    - attributes:
+        sim_em_diffuse_type: 0
+        sim_em_fast_mode: true
+        sim_em_interactions: 5
+        sim_em_max_num_paths_per_ant_pair: 4000
+        sim_em_rays: 500
+        sim_enable_wideband: true
+        sim_gnb_panel_type: 2
+        sim_is_seeded: true
+        sim_seed: 50
+        sim_ue_max_speed: 2
+        sim_ue_min_speed: 2
+        sim_ue_panel_type: 1
+        sim_enable_dynamic_scattering: true
+        um_enable_urban_mobility: true
+        um_num_vehicles: 1
+        sim_batches: 1
+        sim_simulation_mode: 1
+        sim_slots_per_batch: 2048
+        sim_duration: 0
+        sim_interval: 0
+        sim_samples_per_slot: 1
+  UEs:
+    default: test_data/assets/ue.json
+    add:
+    - id: 0
+      waypoints:
+      - arrival_time: -1
+        azimuth_offset: 0
+        pause_duration: 0
+        pos:
+          lat: 35.65187333080517
+          lon: 139.7399780381669
+        speed: 0
+    update:
+    - attributes:
+        aerial_ue_radiated_power: 23
+        aerial_ue_mech_tilt: 0
+        aerial_ue_manual: true
+        aerial_ue_panel_type: 1
+      ids:
+      - 0
+  VegetationMaterials:
+    default: test_data/assets/vegetation_materials.json

@@ -1,0 +1,1322 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+namespace {
+
+template <typename T, typename = void> struct has_x : std::false_type {};
+
+template <typename T> struct has_x<T, decltype((void)T::x)> : std::true_type {};
+
+template <typename T, typename = void>
+struct is_subscriptable : std::false_type {};
+
+template <typename T>
+struct is_subscriptable<T, decltype((void)std::declval<T>()[int()])>
+    : std::true_type {};
+
+template <typename T, typename Enable = void> struct Vecapter {
+  using element_t = T;
+
+  template <typename F>
+  static std::vector<F> as_flat_vector(const std::vector<T> &in) {
+    return std::vector<F>(std::begin(in), std::end(in));
+  }
+  static element_t X(const T &v) { return v[0]; }
+  static element_t Y(const T &v) { return v[1]; }
+  static element_t Z(const T &v) { return v[2]; }
+};
+
+template <typename T>
+struct Vecapter<T, typename std::enable_if<has_x<T>::value>::type> {
+  using element_t = decltype(T::x);
+
+  template <typename F>
+  static std::vector<F> as_flat_vector(const std::vector<T> &in) {
+    std::vector<F> out(3 * in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+      out[3 * i + 0] = in[i].x;
+      out[3 * i + 1] = in[i].y;
+      out[3 * i + 2] = in[i].z;
+    }
+    return out;
+  }
+  static element_t X(const T &v) { return v.x; }
+  static element_t Y(const T &v) { return v.y; }
+  static element_t Z(const T &v) { return v.z; }
+};
+
+template <typename T>
+struct Vecapter<T, typename std::enable_if<is_subscriptable<T>::value &&
+                                           !has_x<T>::value>::type> {
+  using element_t =
+      typename std::remove_reference<decltype(std::declval<T>()[int()])>::type;
+
+  template <typename F>
+  static std::vector<F> as_flat_vector(const std::vector<T> &in) {
+    std::vector<F> out(3 * in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+      out[3 * i + 0] = in[i][0];
+      out[3 * i + 1] = in[i][1];
+      out[3 * i + 2] = in[i][2];
+    }
+    return out;
+  }
+  static element_t X(const T &v) { return v[0]; }
+  static element_t Y(const T &v) { return v[1]; }
+  static element_t Z(const T &v) { return v[2]; }
+};
+
+} // namespace
+
+template <typename coord_t, typename index_t>
+Location_t<coord_t, index_t>::Location_t()
+    : position{0, 0, 0}, indices{0, 0, 0}, kind(NONE) {}
+
+template <typename coord_t, typename index_t>
+Location_t<coord_t, index_t>::operator bool() const {
+  return kind != NONE;
+}
+
+template <typename coord_t, typename index_t>
+coord_t Location_t<coord_t, index_t>::operator[](int i) const {
+  return position[i];
+}
+
+template <typename coord_t, typename index_t>
+Location_t<coord_t, index_t>::operator typename Location_t<
+    coord_t, index_t>::vec_t() const {
+  return position;
+}
+
+template <typename coord_t, typename index_t>
+typename Location_t<coord_t, index_t>::kind_t
+Location_t<coord_t, index_t>::getKind() const {
+  return kind;
+}
+
+template <typename coord_t, typename index_t>
+index_t Location_t<coord_t, index_t>::vertex() const {
+  if (kind == VERTEX) {
+    return indices[0];
+  } else {
+    return std::numeric_limits<index_t>::max();
+  }
+}
+
+template <typename coord_t, typename index_t>
+std::tuple<index_t, index_t, index_t>
+Location_t<coord_t, index_t>::edge() const {
+  if (kind == EDGE) {
+    return std::make_tuple(indices[0], indices[1], indices[2]);
+  } else {
+    return std::make_tuple(std::numeric_limits<index_t>::max(),
+                           std::numeric_limits<index_t>::max(),
+                           std::numeric_limits<index_t>::max());
+  }
+}
+
+template <typename coord_t, typename index_t>
+bool Location_t<coord_t, index_t>::contains_vertex(index_t idx) const {
+  return indices[0] == idx || indices[1] == idx || indices[2] == idx;
+}
+
+template <typename coord_t, typename index_t>
+bool Location_t<coord_t, index_t>::contains_edge(
+    std::tuple<index_t, index_t, index_t> edge) const {
+  return contains_vertex(std::get<0>(edge)) &&
+         contains_vertex(std::get<1>(edge));
+}
+
+template <typename coord_t, typename index_t>
+bool Location_t<coord_t, index_t>::same_triangle(
+    const Location_t &other) const {
+  return contains_vertex(other.indices[0]) &&
+         contains_vertex(other.indices[1]) && contains_vertex(other.indices[2]);
+}
+
+template <typename coord_t, typename index_t>
+coord_t NavigationMesh<coord_t, index_t>::triangle_weight(index_t i) const {
+  vec_t a = v(indices[3 * i + 0]);
+  vec_t b = v(indices[3 * i + 1]);
+  vec_t c = v(indices[3 * i + 2]);
+  // calculated the area as projected into the xy plane
+  return std::abs(cross2(diff(b, a), diff(c, a)));
+}
+
+template <typename coord_t, typename index_t>
+template <typename T, typename I>
+NavigationMesh<coord_t, index_t>::NavigationMesh(
+    const std::vector<T> &in_vertices, const std::vector<I> &in_indices)
+    : indices(Vecapter<I>::template as_flat_vector<index_t>(in_indices)),
+      vertices(Vecapter<T>::template as_flat_vector<coord_t>(in_vertices)) {
+  // initialize supporting connectivity data structures
+  wingedEdges = winged_t(indices);
+  build_edge_table();
+  build_triangle_table();
+
+  // label components
+  components = nav_util::label_triangle_mesh_components(indices);
+  std::tie(triangle_by_component, component_offset) =
+      nav_util::compute_component_table_triangles(components, indices);
+
+  // calculate triangle weight table for random picking
+  triangle_cumulative_weight.resize(triangle_by_component.size() + 1, 0);
+  coord_t sum = 0;
+  for (size_t i = 0; i < triangle_by_component.size(); ++i) {
+    sum += triangle_weight(triangle_by_component[i]);
+    triangle_cumulative_weight[i + 1] = sum;
+  }
+
+  // build a bvh for triangle queries
+  bvh = bvh2d::bvh_init_nodes_from_triangles(vertices, 3, indices);
+  bvh2d::bvh_build(bvh);
+}
+
+template <typename coord_t, typename index_t>
+NavigationMesh<coord_t, index_t>::NavigationMesh(
+    const std::vector<coord_t> &in_vertices,
+    const std::vector<index_t> &in_indices,
+    const std::vector<index_t> &in_triangles)
+    : NavigationMesh(in_vertices, in_indices) {
+  triangle_payload = in_triangles;
+}
+template <typename coord_t, typename index_t>
+void NavigationMesh<coord_t, index_t>::randomSeed(
+    random_engine::result_type seed) {
+  rnd.seed(seed);
+}
+
+template <typename coord_t, typename index_t>
+NavigationMesh<coord_t, index_t>
+NavigationMesh<coord_t, index_t>::applyBounds(coord_t *clip_planes,
+                                              index_t clip_plane_count) const {
+  std::vector<coord_t> clip_vertices = vertices;
+  auto [clip_indices, clip_triangles] = nav_util::clipMesh(
+      clip_vertices, indices, clip_planes, clip_plane_count * 4);
+  auto lut = nav_util::compactIndices(clip_indices.data(), clip_indices.size());
+  size_t size = nav_util::applyIndices(clip_vertices, lut, 3);
+  clip_vertices.resize(3 * size);
+
+  if (!triangle_payload.empty()) {
+    for (auto &x : clip_triangles) {
+      x = triangle_payload[x];
+    }
+  }
+  return NavigationMesh(clip_vertices, clip_indices, clip_triangles);
+}
+
+template <typename coord_t, typename index_t>
+bool NavigationMesh<coord_t, index_t>::empty() const {
+  return indices.empty();
+}
+
+template <typename coord_t, typename index_t>
+template <typename F>
+std::optional<std::vector<typename NavigationMesh<coord_t, index_t>::Location>>
+NavigationMesh<coord_t, index_t>::a_star(Location from, Location to,
+                                         F f) const {
+  // if these aren't in the same component there is no path and
+  // this would just waste time
+  if (components[from.indices[0]] != components[from.indices[0]]) {
+    return std::nullopt;
+  }
+
+  // node distance table
+  std::vector<coord_t> distance(vertices.size() / 3,
+                                std::numeric_limits<coord_t>::max());
+  std::vector<index_t> prev(vertices.size() / 3);
+
+  auto cmp = [](std::pair<index_t, coord_t> a, std::pair<index_t, coord_t> b) {
+    return a.second > b.second;
+  };
+
+  std::priority_queue<std::pair<index_t, coord_t>,
+                      std::vector<std::pair<index_t, coord_t>>, decltype(cmp)>
+      active(cmp);
+
+  // insert target location
+  for (int i = 0; i < 3; ++i) {
+    if (distance[to.indices[i]] == std::numeric_limits<coord_t>::max()) {
+      coord_t weight = 1;
+      if (!std::is_same<one, F>::value) {
+        weight =
+            f(getTriangleIndex(to.indices[0], to.indices[1], to.indices[2]));
+      }
+      coord_t d = weight * dist(v(to.indices[i]), to.position);
+      distance[to.indices[i]] = d;
+      active.emplace(to.indices[i], d + dist(v(to.indices[i]), from.position));
+      prev[to.indices[i]] = to.indices[i];
+    }
+  }
+
+  index_t last = winged_t::NONE;
+  // run until we either found the from node or
+  // have explored all reachable nodes
+  while (!active.empty()) {
+    index_t cur = active.top().first;
+    active.pop();
+    // found it, we can early exit here
+    if (from.contains_vertex(cur)) {
+      last = cur;
+      break;
+    }
+
+    // iterate over edges
+    index_t begin = vertex_edge_offset[cur];
+    index_t end = vertex_edge_offset[cur + 1];
+
+    for (index_t i = begin; i < end; ++i) {
+      index_t next = vertex_edges[i];
+      // calculate estimated distance
+      coord_t weight = 1;
+      if (!std::is_same<one, F>::value) {
+        index_t left = wingedEdges.left(cur, next);
+        index_t right = wingedEdges.right(cur, next);
+        coord_t wl = left == winged_t::NONE
+                         ? std::numeric_limits<coord_t>::max()
+                         : f(getTriangleIndex(cur, next, left));
+        coord_t wr = right == winged_t::NONE
+                         ? std::numeric_limits<coord_t>::max()
+                         : f(getTriangleIndex(next, cur, right));
+        weight = std::min(wl, wr);
+      }
+      coord_t d = distance[cur] + weight * dist(v(cur), v(next));
+      if (d < distance[next]) {
+        // if the estimated distance is shorter than the known
+        // distance replace it and add the node to the queue
+        distance[next] = d;
+        active.emplace(next, d + dist(v(next), from.position));
+        prev[next] = cur;
+      }
+    }
+  }
+
+  // if the from node has been found reconstruct the path
+  if (last != winged_t::NONE) {
+    std::vector<Location> path;
+    path.push_back(from);
+    path.push_back(make_vertex_location(last, last, last));
+    index_t cur = last;
+    while (!to.contains_vertex(cur)) {
+      cur = prev[cur];
+      path.push_back(make_vertex_location(cur, cur, cur));
+    }
+    path.push_back(to);
+    return path;
+  } else {
+    return std::nullopt;
+  }
+}
+
+// template <typename coord_t, typename index_t>
+// std::optional<std::vector<typename NavigationMesh<coord_t,
+// index_t>::Location>> NavigationMesh<coord_t, index_t>::a_star(Location from,
+// Location to) const {
+//   return a_star(from, to, [](index_t) { return 1; });
+// }
+
+template <typename coord_t, typename index_t>
+bool NavigationMesh<coord_t, index_t>::isReachable(Location a,
+                                                   Location b) const {
+  return a && b && components[a.indices[0]] == components[b.indices[0]];
+}
+
+template <typename coord_t, typename index_t>
+template <typename T>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestLocation(const T &v) const {
+  using adapt = Vecapter<T>;
+  return closestLocation(adapt::X(v), adapt::Y(v), adapt::Z(v));
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestLocation(coord_t x, coord_t y,
+                                                  coord_t z) const {
+  vec_t p{x, y, z};
+  coord_t diff = std::numeric_limits<coord_t>::max();
+  Location best;
+  bvh2d::bvh_query(bvh, x, y, [&](unsigned int i) {
+    vec_t a = v(indices[i + 0]);
+    vec_t b = v(indices[i + 1]);
+    vec_t c = v(indices[i + 2]);
+    if (in_triangle_xy(a, b, c, p)) {
+      vec_t bary = bary_xy(a, b, c, p);
+      vec_t projected = berp(a, b, c, bary);
+      coord_t d = std::abs(p[2] - projected[2]);
+      if (d < diff) {
+        best = make_triangle_location(indices[i + 0], indices[i + 1],
+                                      indices[i + 2], projected);
+        diff = d;
+      }
+    }
+    return false;
+  });
+
+  return best;
+}
+
+template <typename coord_t, typename index_t>
+template <typename T>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestReachableLocation(Location loc,
+                                                           const T &v) const {
+  using adapt = Vecapter<T>;
+  return closestReachableLocation(loc, adapt::X(v), adapt::Y(v), adapt::Z(v));
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestReachableLocation(Location loc,
+                                                           coord_t x, coord_t y,
+                                                           coord_t z) const {
+  int component = components[loc.indices[0]];
+  vec_t p{x, y, z};
+  coord_t diff = std::numeric_limits<coord_t>::max();
+  Location best;
+  bvh2d::bvh_query(bvh, x, y, [&](unsigned int i) {
+    vec_t a = v(indices[i + 0]);
+    vec_t b = v(indices[i + 1]);
+    vec_t c = v(indices[i + 2]);
+
+    if (component == components[indices[i]] && in_triangle_xy(a, b, c, p)) {
+      vec_t bary = bary_xy(a, b, c, p);
+      vec_t projected = berp(a, b, c, bary);
+      coord_t d = std::abs(p[2] - projected[2]);
+      if (d < diff) {
+        best = make_triangle_location(indices[i + 0], indices[i + 1],
+                                      indices[i + 2], projected);
+        diff = d;
+      }
+    }
+    return false;
+  });
+
+  return best;
+}
+
+template <typename coord_t, typename index_t>
+template <typename T>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestLocationSnap(const T &v) const {
+  using adapt = Vecapter<T>;
+  return closestLocationSnap(adapt::X(v), adapt::Y(v), adapt::Z(v));
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestLocationSnap(coord_t x, coord_t y,
+                                                      coord_t z) const {
+  if (empty()) {
+    return Location{};
+  }
+  if (auto exact = closestLocation(x, y, z)) {
+    return exact;
+  }
+
+  vec_t p{x, y, z};
+  uint32_t idx = 0;
+  bvh2d::bvh_query_distance_func(
+      bvh, std::array<float, 4>{x, y, x, y}, idx, [&](unsigned int i) {
+        vec_t a = v(indices[i + 0]);
+        vec_t b = v(indices[i + 1]);
+        vec_t c = v(indices[i + 2]);
+        vec_t ea = snap_to_line(a, b, p);
+        vec_t eb = snap_to_line(b, c, p);
+        vec_t ec = snap_to_line(c, a, p);
+        return std::min(std::min(dist(p, ea), dist(p, eb)), dist(p, ec));
+      });
+
+  index_t ia = indices[idx + 0];
+  index_t ib = indices[idx + 1];
+  index_t ic = indices[idx + 2];
+  vec_t a = v(ia);
+  vec_t b = v(ib);
+  vec_t c = v(ic);
+  vec_t eab = snap_to_line(a, b, p);
+  vec_t ebc = snap_to_line(b, c, p);
+  vec_t eca = snap_to_line(c, a, p);
+  coord_t dab = dist(p, eab);
+  coord_t dbc = dist(p, ebc);
+  coord_t dca = dist(p, eca);
+
+  if (dab < dbc) {
+    if (dab < dca) {
+      return make_edge_location(ia, ib, ic, eab);
+    } else {
+      return make_edge_location(ic, ia, ib, eca);
+    }
+  } else {
+    if (dbc < dca) {
+      return make_edge_location(ib, ic, ia, ebc);
+    } else {
+      return make_edge_location(ic, ia, ib, eca);
+    }
+  }
+}
+
+template <typename coord_t, typename index_t>
+template <typename T>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestReachableLocationSnap(
+    Location loc, const T &v) const {
+  using adapt = Vecapter<T>;
+  return closestReachableLocationSnap(loc, adapt::X(v), adapt::Y(v),
+                                      adapt::Z(v));
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::closestReachableLocationSnap(
+    Location loc, coord_t x, coord_t y, coord_t z) const {
+
+  if (empty()) {
+    return Location{};
+  }
+
+  if (!loc) {
+    // invalid location
+    return loc;
+  }
+
+  if (auto exact = closestLocation(x, y, z)) {
+    if (isReachable(loc, exact)) {
+      return exact;
+    }
+  }
+
+  int component = components[loc.indices[0]];
+
+  vec_t p{x, y, z};
+  uint32_t idx = 0;
+  bvh2d::bvh_query_distance_func(
+      bvh, std::array<float, 4>{x, y, x, y}, idx, [&](unsigned int i) {
+        if (component != components[indices[i + 0]]) {
+          return std::numeric_limits<float>::max();
+        }
+        vec_t a = v(indices[i + 0]);
+        vec_t b = v(indices[i + 1]);
+        vec_t c = v(indices[i + 2]);
+        vec_t ea = snap_to_line(a, b, p);
+        vec_t eb = snap_to_line(b, c, p);
+        vec_t ec = snap_to_line(c, a, p);
+        return std::min(std::min(dist(p, ea), dist(p, eb)), dist(p, ec));
+      });
+
+  // we don't need to recheck component here since if loc
+  // is valid there is at least one valid snap location
+  // in that same triangle which we should have found
+  index_t ia = indices[idx + 0];
+  index_t ib = indices[idx + 1];
+  index_t ic = indices[idx + 2];
+  vec_t a = v(ia);
+  vec_t b = v(ib);
+  vec_t c = v(ic);
+  vec_t eab = snap_to_line(a, b, p);
+  vec_t ebc = snap_to_line(b, c, p);
+  vec_t eca = snap_to_line(c, a, p);
+  coord_t dab = dist(p, eab);
+  coord_t dbc = dist(p, ebc);
+  coord_t dca = dist(p, eca);
+
+  if (dab < dbc) {
+    if (dab < dca) {
+      return make_edge_location(ia, ib, ic, eab);
+    } else {
+      return make_edge_location(ic, ia, ib, eca);
+    }
+  } else {
+    if (dbc < dca) {
+      return make_edge_location(ib, ic, ia, ebc);
+    } else {
+      return make_edge_location(ic, ia, ib, eca);
+    }
+  }
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::uniform_bary() {
+  std::uniform_real_distribution<coord_t> uniform01(0.0, 1.0);
+  coord_t s = uniform01(rnd);
+  coord_t t = uniform01(rnd);
+  if (s + t > 1) {
+    s = 1 - s;
+    t = 1 - t;
+  }
+  return vec_t{s, t, 1 - s - t};
+}
+
+template <typename coord_t, typename index_t>
+index_t NavigationMesh<coord_t, index_t>::pick_random_triangle(index_t from,
+                                                               index_t to) {
+  std::uniform_real_distribution<coord_t> uniform_range(
+      triangle_cumulative_weight[from], triangle_cumulative_weight[to]);
+  coord_t pick = uniform_range(rnd);
+  auto iter = std::upper_bound(triangle_cumulative_weight.begin() + from,
+                               triangle_cumulative_weight.begin() + to, pick);
+  auto idx = iter - triangle_cumulative_weight.begin();
+  if (idx <= from) {
+    idx = from + 1;
+  } else if (idx > to) {
+    idx = to;
+  }
+  return triangle_by_component[idx - 1];
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::randomLocation() {
+  if (empty()) {
+    return Location{};
+  }
+
+  // pick from entire range
+  unsigned int triangle =
+      pick_random_triangle(0, triangle_cumulative_weight.size() - 1);
+  index_t a = indices[3 * triangle + 0];
+  index_t b = indices[3 * triangle + 1];
+  index_t c = indices[3 * triangle + 2];
+
+  vec_t p = berp(v(a), v(b), v(c), uniform_bary());
+  return make_triangle_location(a, b, c, p);
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::randomReachableLocation(Location loc) {
+  if (empty()) {
+    return Location{};
+  }
+
+  if (!loc) {
+    // invalid location
+    return loc;
+  }
+
+  int component = components[loc.indices[0]];
+  if (size_t(component) >= component_offset.size()) {
+    // invalid component (?)
+    return loc;
+  }
+
+  int begin = component_offset[component];
+  int end = component_offset[component + 1];
+
+  // pick only within component
+  unsigned int triangle = pick_random_triangle(begin, end);
+  index_t a = indices[3 * triangle + 0];
+  index_t b = indices[3 * triangle + 1];
+  index_t c = indices[3 * triangle + 2];
+
+  vec_t p = berp(v(a), v(b), v(c), uniform_bary());
+  return make_triangle_location(a, b, c, p);
+}
+
+template <typename coord_t, typename index_t>
+std::optional<std::vector<typename NavigationMesh<coord_t, index_t>::Location>>
+NavigationMesh<coord_t, index_t>::straightPath(Location from,
+                                               Location to) const {
+  std::vector<Location> path;
+  const vec_t base = from.position;
+
+  vec_t dir = diff(to.position, from.position);
+
+  vec_t dir2 = {dir[0], dir[1], 0};
+  coord_t dst = dot3(dir2, to.position);
+
+  vec_t axis = plane_axis(from.position, to.position);
+  if (dot3(axis, axis) == 0.0f) {
+    // if we can't determine a plane direction
+    // the rest of the algorithm doesn't make sense
+    return std::nullopt;
+  }
+
+  path.push_back(from);
+
+  Location cur = from;
+
+  if (arrived(cur, to)) {
+    path.push_back(to);
+    return path;
+  }
+
+  coord_t progress = dot3(cur.position, dir2);
+
+  for (int i = 0;; ++i) {
+    cur = step(cur, dir, axis, base);
+
+    if (!cur) {
+      return std::nullopt;
+    }
+
+    if (arrived(cur, to)) {
+      path.push_back(to);
+      return path;
+    }
+
+    if (dot3(dir2, cur.position) > dst) {
+      // shot past destination
+      return std::nullopt;
+    }
+
+    if (progress >= dot3(cur.position, dir2)) {
+      // not making progress
+      return std::nullopt;
+    } else {
+      progress = dot3(cur.position, dir2);
+    }
+
+    path.push_back(cur);
+  }
+  return std::nullopt;
+}
+
+template <typename coord_t, typename index_t>
+template <typename F>
+std::optional<std::tuple<
+    std::vector<typename NavigationMesh<coord_t, index_t>::Location>, coord_t>>
+NavigationMesh<coord_t, index_t>::straightPath(Location from, Location to,
+                                               F f) const {
+  std::vector<Location> path;
+  const vec_t base = from.position;
+
+  vec_t dir = diff(to.position, from.position);
+
+  vec_t dir2 = {dir[0], dir[1], 0};
+  coord_t dst = dot3(dir2, to.position);
+
+  vec_t axis = plane_axis(from.position, to.position);
+  if (dot3(axis, axis) == 0.0f) {
+    // if we can't determine a plane direction
+    // the rest of the algorithm doesn't make sense
+    return std::nullopt;
+  }
+
+  path.push_back(from);
+
+  Location cur = from;
+  coord_t weighted_distance = 0;
+
+  if (arrived(cur, to)) {
+    path.push_back(to);
+
+    coord_t weight = f(getTriangleIndex(cur));
+    weighted_distance += weight * dist(cur.position, to.position);
+
+    return std::make_tuple(path, weighted_distance);
+  }
+
+  coord_t progress = dot3(cur.position, dir2);
+
+  for (int i = 0;; ++i) {
+    Location prev = cur;
+    cur = step(cur, dir, axis, base);
+
+    if (!cur) {
+      return std::nullopt;
+    }
+
+    coord_t weight = f(getTriangleIndex(cur));
+    weighted_distance += weight * dist(prev.position, cur.position);
+
+    if (arrived(cur, to)) {
+      path.push_back(to);
+      return std::make_tuple(path, weighted_distance);
+    }
+
+    if (dot3(dir2, cur.position) > dst) {
+      // shot past destination
+      return std::nullopt;
+    }
+
+    if (progress >= dot3(cur.position, dir2)) {
+      // not making progress
+      return std::nullopt;
+    } else {
+      progress = dot3(cur.position, dir2);
+    }
+
+    path.push_back(cur);
+  }
+  return std::nullopt;
+}
+
+template <typename coord_t, typename index_t>
+std::vector<typename NavigationMesh<coord_t, index_t>::Location>
+NavigationMesh<coord_t, index_t>::straightenPath(
+    const std::vector<Location> &nodes) const {
+  std::vector<Location> out;
+  size_t cur = 0;
+  while (cur < nodes.size() - 1) {
+    size_t candidate = nodes.size() - 1;
+
+    while (candidate > cur + 1) {
+      if (auto segment = straightPath(nodes[cur], nodes[candidate])) {
+        out.insert(out.end(), segment->begin(), segment->end() - 1);
+        break;
+      } else {
+        candidate -= 1;
+      }
+    }
+    if (candidate == cur + 1) {
+      out.push_back(nodes[cur]);
+    }
+    cur = candidate;
+  }
+  out.push_back(nodes.back());
+  return out;
+}
+
+template <typename coord_t, typename index_t>
+std::vector<typename NavigationMesh<coord_t, index_t>::vec_t>
+NavigationMesh<coord_t, index_t>::samplePathEqualDistance(
+    const std::vector<Location> &path, coord_t dx) const {
+  std::vector<vec_t> out;
+  if (path.empty()) {
+    return out;
+  }
+
+  coord_t s = 0;
+  size_t cur = 0;
+  // add first
+  out.push_back(path[cur]);
+
+  while (cur + 1 < path.size()) {
+    coord_t d = dist(path[cur].position, path[cur + 1].position);
+    while (s + dx < d) {
+      s += dx;
+      vec_t pos = lerp(path[cur], path[cur + 1], s / d);
+      out.push_back(pos);
+    }
+    s -= d;
+    cur += 1;
+  }
+  // add last (this one may not be equidistant)
+  out.push_back(path[cur]);
+
+  return out;
+}
+
+template <typename coord_t, typename index_t>
+index_t NavigationMesh<coord_t, index_t>::getTriangleIndex(Location loc) const {
+  return getTriangleIndex(loc.indices[0], loc.indices[1], loc.indices[2]);
+}
+
+template <typename coord_t, typename index_t>
+index_t NavigationMesh<coord_t, index_t>::getTriangleIndex(index_t a, index_t b,
+                                                           index_t c) const {
+  index_t idx = find_triangle(a, b, c);
+  if (triangle_payload.empty()) {
+    return idx;
+  } else if (idx < triangle_payload.size()) {
+    return triangle_payload[idx];
+  } else {
+    return winged_t::NONE;
+  }
+}
+
+template <typename coord_t, typename index_t>
+void NavigationMesh<coord_t, index_t>::build_edge_table() {
+  size_t vertex_count = vertices.size() / 3;
+
+  // extract all edges from mesh
+  std::vector<std::tuple<index_t, index_t>> edges;
+  edges.reserve(indices.size());
+  for (size_t i = 0; i < indices.size(); i += 3) {
+    for (size_t j = 0; j < 3; ++j) {
+      index_t from = indices[i + j];
+      index_t to = indices[i + (j + 1) % 3];
+      if (from < to) {
+        edges.emplace_back(from, to);
+      } else {
+        edges.emplace_back(to, from);
+      }
+    }
+  }
+
+  // remove duplicates (most edges appear twice)
+  std::sort(edges.begin(), edges.end());
+  auto unique_end = std::unique(edges.begin(), edges.end());
+  edges.erase(unique_end, edges.end());
+
+  // count edges per vertex
+  vertex_edge_offset.resize(vertex_count + 1, 0);
+  for (auto [from, to] : edges) {
+    vertex_edge_offset[from] += 1;
+    vertex_edge_offset[to] += 1;
+  }
+  // cumulative sum
+  index_t edge_sum = 0;
+  for (size_t i = 0; i < vertex_edge_offset.size(); ++i) {
+    index_t value = edge_sum;
+    edge_sum += vertex_edge_offset[i];
+    vertex_edge_offset[i] = value;
+  }
+  vertex_edges.resize(edge_sum);
+  {
+    std::vector<index_t> histogram(vertex_count + 1, 0);
+
+    for (auto [from, to] : edges) {
+      vertex_edges[vertex_edge_offset[from] + (histogram[from]++)] = to;
+      vertex_edges[vertex_edge_offset[to] + (histogram[to]++)] = from;
+    }
+  }
+}
+
+template <typename coord_t, typename index_t>
+void NavigationMesh<coord_t, index_t>::build_triangle_table() {
+  std::vector<index_t> histogram(vertices.size() / 3, 0);
+  for (size_t i = 0; i < indices.size(); i += 3) {
+    index_t lowest =
+        std::min(std::min(indices[i + 0], indices[i + 1]), indices[i + 2]);
+    histogram[lowest] += 1;
+  }
+
+  triangle_offset.resize(vertices.size() / 3 + 1, 0);
+  for (size_t i = 0; i < histogram.size(); ++i) {
+    triangle_offset[i + 1] = triangle_offset[i] + histogram[i];
+  }
+
+  std::fill(histogram.begin(), histogram.end(), index_t(0));
+  triangle_table.resize(indices.size() / 3);
+  for (size_t i = 0; i < indices.size(); i += 3) {
+    index_t lowest =
+        std::min(std::min(indices[i + 0], indices[i + 1]), indices[i + 2]);
+    index_t dst = histogram[lowest] + triangle_offset[lowest];
+    histogram[lowest] += 1;
+    triangle_table[dst] = i / 3;
+  }
+}
+
+template <typename coord_t, typename index_t>
+index_t NavigationMesh<coord_t, index_t>::find_triangle(index_t a, index_t b,
+                                                        index_t c) const {
+  index_t lowest = std::min(std::min(a, b), c);
+  if (lowest + 1 >= triangle_offset.size()) {
+    return winged_t::NONE;
+  }
+  index_t begin = triangle_offset[lowest];
+  index_t end = triangle_offset[lowest + 1];
+  for (index_t i = begin; i < end; ++i) {
+    index_t idx = triangle_table[i];
+    if ((a == indices[3 * idx + 0] && b == indices[3 * idx + 1] &&
+         c == indices[3 * idx + 2]) ||
+        (b == indices[3 * idx + 0] && c == indices[3 * idx + 1] &&
+         a == indices[3 * idx + 2]) ||
+        (c == indices[3 * idx + 0] && a == indices[3 * idx + 1] &&
+         b == indices[3 * idx + 2])) {
+      return idx;
+    }
+  }
+  return winged_t::NONE;
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::v(index_t i) const {
+  return vec_t{vertices[3 * i + 0], vertices[3 * i + 1], vertices[3 * i + 2]};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::diff(const vec_t &a, const vec_t &b) const {
+  return vec_t{a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::axpy(coord_t a, const vec_t &x,
+                                       const vec_t &y) const {
+  return vec_t{a * x[0] + y[0], a * x[1] + y[1], a * x[2] + y[2]};
+}
+
+template <typename coord_t, typename index_t>
+coord_t NavigationMesh<coord_t, index_t>::dot3(const vec_t &a,
+                                               const vec_t &b) const {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::cross(const vec_t &a, const vec_t &b) const {
+  return vec_t{a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2],
+               a[0] * b[1] - a[1] * b[0]};
+}
+
+template <typename coord_t, typename index_t>
+coord_t NavigationMesh<coord_t, index_t>::cross2(const vec_t &a,
+                                                 const vec_t &b) const {
+  return a[0] * b[1] - a[1] * b[0];
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::lerp(const vec_t &a, const vec_t &b,
+                                       coord_t s) const {
+  return vec_t{a[0] + s * (b[0] - a[0]), a[1] + s * (b[1] - a[1]),
+               a[2] + s * (b[2] - a[2])};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::berp(const vec_t &a, const vec_t &b,
+                                       const vec_t &c, const vec_t &uvw) const {
+  return vec_t{a[0] * uvw[0] + b[0] * uvw[1] + c[0] * uvw[2],
+               a[1] * uvw[0] + b[1] * uvw[1] + c[1] * uvw[2],
+               a[2] * uvw[0] + b[2] * uvw[1] + c[2] * uvw[2]};
+}
+
+template <typename coord_t, typename index_t>
+coord_t NavigationMesh<coord_t, index_t>::dist(const vec_t &a,
+                                               const vec_t &b) const {
+  vec_t d = diff(a, b);
+  return std::sqrt(dot3(d, d));
+}
+
+template <typename coord_t, typename index_t>
+bool NavigationMesh<coord_t, index_t>::in_triangle_xy(const vec_t &a,
+                                                      const vec_t &b,
+                                                      const vec_t &c,
+                                                      const vec_t &p) const {
+  coord_t ca = cross2(diff(b, a), diff(p, a));
+  coord_t cb = cross2(diff(c, b), diff(p, b));
+  coord_t cc = cross2(diff(a, c), diff(p, c));
+  return (ca >= 0 && cb >= 0 && cc >= 0) || (ca <= 0 && cb <= 0 && cc <= 0);
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::bary_xy(const vec_t &a, const vec_t &b,
+                                          const vec_t &c,
+                                          const vec_t &p) const {
+  vec_t v0 = diff(b, a);
+  vec_t v1 = diff(c, a);
+  vec_t v2 = diff(p, a);
+  coord_t idet = coord_t(1) / (v0[0] * v1[1] - v0[1] * v1[0]);
+  coord_t v = idet * (v2[0] * v1[1] - v2[1] * v1[0]);
+  coord_t w = idet * (v0[0] * v2[1] - v0[1] * v2[0]);
+  return vec_t{1 - v - w, v, w};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::snap_to_line(const vec_t &a, const vec_t &b,
+                                               const vec_t &p) const {
+  vec_t dir = diff(b, a);
+  vec_t pa = diff(p, a);
+  coord_t l2 = dot3(dir, dir);
+  coord_t s = dot3(dir, pa);
+  if (s <= 0) {
+    return a;
+  } else if (s >= l2) {
+    return b;
+  } else {
+    return axpy(s / l2, dir, a);
+  }
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::vec_t
+NavigationMesh<coord_t, index_t>::plane_axis(const vec_t &from,
+                                             const vec_t &to) const {
+  vec_t dir = diff(to, from);
+  vec_t up = {0.0f, 0.0f, 1.0f};
+  return cross(up, dir);
+}
+
+template <typename coord_t, typename index_t>
+coord_t NavigationMesh<coord_t, index_t>::plane_dist(const vec_t &axis,
+                                                     const vec_t &base,
+                                                     const vec_t &point) const {
+  vec_t r = diff(point, base);
+  return dot3(axis, r);
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::make_vertex_location(index_t a, index_t b,
+                                                       index_t c) const {
+  Location loc;
+  loc.indices[0] = a;
+  loc.indices[1] = b;
+  loc.indices[2] = c;
+  loc.position = v(a);
+  loc.kind = Location::VERTEX;
+  return loc;
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::make_edge_location(index_t a, index_t b,
+                                                     index_t c, coord_t wa,
+                                                     coord_t wb) const {
+  Location loc;
+
+  coord_t weight = wb / (wa + wb);
+  loc.position = lerp(v(b), v(a), weight);
+
+  if (loc.position == v(a)) {
+    loc.indices[0] = a;
+    loc.indices[1] = b;
+    loc.indices[2] = c;
+    loc.kind = Location::VERTEX;
+  } else if (loc.position == v(b)) {
+    loc.indices[0] = b;
+    loc.indices[1] = c;
+    loc.indices[2] = a;
+    loc.kind = Location::VERTEX;
+  } else {
+    loc.indices[0] = a;
+    loc.indices[1] = b;
+    loc.indices[2] = c;
+    loc.kind = Location::EDGE;
+  }
+  return loc;
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::make_edge_location(index_t a, index_t b,
+                                                     index_t c, vec_t p) const {
+  Location loc;
+  loc.position = p;
+
+  if (loc.position == v(a)) {
+    loc.indices[0] = a;
+    loc.indices[1] = b;
+    loc.indices[2] = c;
+    loc.kind = Location::VERTEX;
+  } else if (loc.position == v(b)) {
+    loc.indices[0] = b;
+    loc.indices[1] = c;
+    loc.indices[2] = a;
+    loc.kind = Location::VERTEX;
+  } else {
+    loc.indices[0] = a;
+    loc.indices[1] = b;
+    loc.indices[2] = c;
+    loc.kind = Location::EDGE;
+  }
+  return loc;
+}
+
+template <typename coord_t, typename index_t>
+template <typename T>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::make_triangle_location(
+    const std::array<index_t, 3> idx, const T &pos0) const {
+  return make_triangle_location(idx[0], idx[1], idx[2], pos0);
+}
+
+template <typename coord_t, typename index_t>
+template <typename T>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::make_triangle_location(index_t a, index_t b,
+                                                         index_t c,
+                                                         const T &pos0) const {
+  Location loc;
+  loc.position = vec_t{pos0[0], pos0[1], pos0[2]};
+  std::array<index_t, 3> tri{a, b, c};
+
+  for (int i = 0; i < 3; ++i) {
+    vec_t va = v(tri[i]);
+    if (loc.position == va) {
+      loc.indices[0] = tri[i];
+      loc.indices[1] = tri[(i + 1) % 3];
+      loc.indices[2] = tri[(i + 2) % 3];
+      loc.kind = Location::VERTEX;
+      return loc;
+    }
+    vec_t vb = v(tri[(i + 1) % 3]);
+    if (loc.position != vb) {
+      vec_t cr = cross(diff(vb, va), diff(loc.position, va));
+      if (dot3(cr, cr) == 0) {
+        loc.indices[0] = tri[i];
+        loc.indices[1] = tri[(i + 1) % 3];
+        loc.indices[2] = tri[(i + 2) % 3];
+        loc.kind = Location::EDGE;
+        return loc;
+      }
+    }
+  }
+  loc.indices[0] = a;
+  loc.indices[1] = b;
+  loc.indices[2] = c;
+  loc.kind = Location::TRIANGLE;
+  return loc;
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::from_vertex(Location cur, const vec_t &dir,
+                                              const vec_t &axis,
+                                              const vec_t &base) const {
+  index_t vertex = cur.vertex();
+
+  index_t begin = vertex_edge_offset[vertex];
+  index_t end = vertex_edge_offset[vertex + 1];
+  for (index_t i = begin; i < end; ++i) {
+    Location loc;
+
+    index_t left = vertex_edges[i];
+    index_t right = wingedEdges.right(vertex, left);
+
+    if (right == winged_t::NONE) {
+      continue;
+    }
+
+    coord_t distleft = plane_dist(axis, base, v(left));
+    coord_t distright = plane_dist(axis, base, v(right));
+    if (distleft == 0) {
+      // hit right vertex
+      loc = make_vertex_location(left, right, vertex);
+    } else if (distright == 0) {
+      // hit right vertex
+      loc = make_vertex_location(right, vertex, left);
+    } else if (distright > 0 && distleft < 0) {
+      // edge intersection
+      loc = make_edge_location(left, right, vertex, -distleft, distright);
+    } else if (distright < 0 && distleft > 0) {
+      // edge intersection
+      loc = make_edge_location(left, right, vertex, distleft, -distright);
+    } else {
+      // doesn't intersect this edge
+      continue;
+    }
+
+    // check if this point appears to make progress towards the destination
+    if (plane_dist(dir, cur.position, loc.position) > 0) {
+      return loc;
+    }
+  }
+  return Location{};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::edge_to_edge(const vec_t &axis,
+                                               const vec_t &base, index_t a,
+                                               index_t b, index_t c) const {
+  coord_t dista = plane_dist(axis, base, v(a));
+  coord_t distb = plane_dist(axis, base, v(b));
+  coord_t distc = plane_dist(axis, base, v(c));
+
+  if (distc == 0) {
+    // exact hit
+    return make_vertex_location(c, a, b);
+  } else if (dista < 0 && distc > 0) {
+    // split a-c
+    return make_edge_location(c, a, b, distc, -dista);
+  } else if (dista > 0 && distc < 0) {
+    // split a-c
+    return make_edge_location(c, a, b, -distc, dista);
+  } else if (distb < 0 && distc > 0) {
+    // split b-c
+    return make_edge_location(c, b, a, distc, -distb);
+  } else if (distb > 0 && distc < 0) {
+    // split b-c
+    return make_edge_location(c, b, a, -distc, distb);
+  } else {
+    //???
+    return Location{};
+  }
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::from_edge(Location cur, const vec_t &dir,
+                                            const vec_t &axis,
+                                            const vec_t &base) const {
+  auto [a, b, c] = cur.edge();
+
+  index_t d = wingedEdges.opposing(a, b, c);
+
+  // most of the time we want the a b d triangle since
+  // we came from a b c
+  if (d != winged_t::NONE) {
+    Location loc = edge_to_edge(axis, base, a, b, d);
+    if (plane_dist(dir, cur.position, loc.position) > 0) {
+      return loc;
+    }
+  }
+
+  // at starting positions there can be ambiguity what direction
+  // the first step happens in so we have to cover this case
+  if (c != winged_t::NONE) {
+    Location loc = edge_to_edge(axis, base, a, b, c);
+    if (plane_dist(dir, cur.position, loc.position) > 0) {
+      return loc;
+    }
+  }
+
+  return Location{};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::from_triangle(Location cur, const vec_t &dir,
+                                                const vec_t &axis,
+                                                const vec_t &base) const {
+  for (index_t i = 0; i < 3; ++i) {
+    Location loc;
+
+    index_t a = cur.indices[i];
+    index_t b = cur.indices[(i + 1) % 3];
+    index_t c = cur.indices[(i + 2) % 3];
+
+    coord_t dista = plane_dist(axis, base, v(a));
+    coord_t distb = plane_dist(axis, base, v(b));
+
+    if (dista == 0) {
+      loc = make_vertex_location(a, b, c);
+    } else if (dista < 0 && distb > 0) {
+      loc = make_edge_location(a, b, c, -dista, distb);
+    } else if (dista > 0 && distb < 0) {
+      loc = make_edge_location(a, b, c, dista, -distb);
+    } else {
+      continue;
+    }
+
+    // check if this point appears to make progress towards the destination
+    if (plane_dist(dir, cur.position, loc.position) > 0) {
+      return loc;
+    }
+  }
+
+  return Location{};
+}
+
+template <typename coord_t, typename index_t>
+typename NavigationMesh<coord_t, index_t>::Location
+NavigationMesh<coord_t, index_t>::step(Location cur, const vec_t &dir,
+                                       const vec_t &axis,
+                                       const vec_t &base) const {
+  auto kind = cur.getKind();
+  if (kind == Location::EDGE) {
+    return from_edge(cur, dir, axis, base);
+  } else if (kind == Location::VERTEX) {
+    return from_vertex(cur, dir, axis, base);
+  } else if (kind == Location::TRIANGLE) {
+    return from_triangle(cur, dir, axis, base);
+  } else {
+    return cur;
+  }
+}
+
+template <typename coord_t, typename index_t>
+bool NavigationMesh<coord_t, index_t>::arrived(Location cur,
+                                               Location to) const {
+  auto kind = to.getKind();
+  if (kind == Location::EDGE) {
+    return cur.contains_edge(to.edge());
+  } else if (kind == Location::VERTEX) {
+    return cur.contains_vertex(to.vertex());
+  } else if (kind == Location::TRIANGLE) {
+    return cur.same_triangle(to);
+  } else {
+    return false;
+  }
+}

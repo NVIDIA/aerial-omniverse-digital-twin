@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-# Quick start (local Nessie + MinIO):
+# Quick start (local Nessie + local S3):
 #   python3 extract_CIR_sample.py --database db_name --ru_id 1 --ue_id 1 --sample 0
 #
 # Add --s3_endpoint, --s3_access_key, --s3_secret_key, or --iceberg_uri when
@@ -70,8 +70,8 @@ def connect_catalog(
 def load_iceberg_catalog(
     warehouse: str = "s3://aerial-data",
     endpoint: str = "http://localhost:9000",
-    access_key: str = "minioadmin",
-    secret_key: str = "minioadmin",
+    access_key: str = "aodtadmin",
+    secret_key: str = "aodtadmin",
     rest_uri: str = "http://localhost:19120/iceberg/",
     catalog_name: str = "default",
 ) -> Catalog:
@@ -90,8 +90,8 @@ def load_iceberg_catalog(
 
 def connect_duckdb_s3(
     endpoint: str = "http://localhost:9000",
-    access_key: str = "minioadmin",
-    secret_key: str = "minioadmin",
+    access_key: str = "aodtadmin",
+    secret_key: str = "aodtadmin",
     region: str = "us-east-1",
 ) -> DuckDBPyConnection:
     host = endpoint.replace("http://", "").replace("https://", "")
@@ -242,11 +242,11 @@ Examples:
         """
     )
 
-    parser.add_argument("--s3_endpoint", type=str, default="http://localhost:9000", help="S3 endpoint URL. Required for MinIO; leave empty for AWS.")
+    parser.add_argument("--s3_endpoint", type=str, default="http://localhost:9000", help="S3 endpoint URL. Required for s3compatible; leave empty for AWS.")
     parser.add_argument("--s3_bucket", type=str, default="aerial-data", help="S3 bucket name")
-    parser.add_argument("--s3_provider", type=str, default="minio", choices=["minio", "aws"], help="S3 provider.")
-    parser.add_argument("--s3_access_key", type=str, default="minioadmin", help="S3 access key (MinIO only)")
-    parser.add_argument("--s3_secret_key", type=str, default="minioadmin", help="S3 secret key (MinIO only)")
+    parser.add_argument("--s3_provider", type=str, default="s3compatible", choices=["s3compatible", "aws"], help="S3 provider.")
+    parser.add_argument("--s3_access_key", type=str, default="aodtadmin", help="S3 access key (s3compatible only)")
+    parser.add_argument("--s3_secret_key", type=str, default="aodtadmin", help="S3 secret key (s3compatible only)")
     parser.add_argument("--iceberg_uri", type=str, default="http://localhost:19120/iceberg", help="Iceberg catalog URI. Needs to be running and reachable.")
     parser.add_argument("--iceberg_catalog_type", type=str, default="rest", choices=["sql", "rest", "glue"], help="Iceberg catalog type")
     parser.add_argument("--database", type=str, dest="database", help="Specifies the database to use", required=True)

@@ -4,6 +4,7 @@
  */
 
 import React, { useState } from "react";
+import { NumberInput } from "@/components/ui/NumberInput";
 import type { Panel } from "~/types/entities";
 import { panelManager } from "~/managers/panelManager";
 import { ANTENNA_TYPES } from "~/constants/antennaTypes";
@@ -391,8 +392,8 @@ const VisualizerModal: React.FC<VisualizerModalProps> = ({
                 <label className="block text-xs text-gray-400 mb-1">
                   Horizontal Antennas
                 </label>
-                <input
-                  type="number"
+                <NumberInput
+                  integer
                   min="1"
                   max="8"
                   className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-white"
@@ -412,8 +413,8 @@ const VisualizerModal: React.FC<VisualizerModalProps> = ({
                 <label className="block text-xs text-gray-400 mb-1">
                   Vertical Antennas
                 </label>
-                <input
-                  type="number"
+                <NumberInput
+                  integer
                   min="1"
                   max="8"
                   className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-white"

@@ -15,7 +15,7 @@ Root: `client/config/`
 │   ── C++ sources (header-only library + bindings) ──
 ├── aodt_config.hpp                  # Umbrella header
 ├── core_types.hpp                   # Enums, constants, AttributeValue/AttributeMap, Position, Waypoint
-├── prims.hpp                        # Domain objects: Panel, DU, RU, UE, SpawnZone, Material, Nodes factory
+├── prims.hpp                        # Domain objects: Panel, RU, UE, SpawnZone, Material, Nodes factory
 ├── prim_collections.hpp             # AssetPaths, VegetationAssetPaths, PrimContainer<T>
 ├── sim_config.hpp                   # SimConfig facade — the main class users interact with
 ├── aodt_config_bindings.cpp         # pybind11 bindings exposing all C++ classes to Python

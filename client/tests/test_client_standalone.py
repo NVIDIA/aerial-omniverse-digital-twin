@@ -8,6 +8,7 @@ import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 import yaml
 
 
@@ -64,13 +65,20 @@ class FakeDigitalTwinClient:
         ]
 
     def allocate_cirs_memory(
-        self, ru_indices, ue_indices_per_ru, is_full_antenna_pair, num_time_steps=None
+        self,
+        ru_indices,
+        ue_indices_per_ru,
+        *,
+        write_cir_angles,
+        is_full_antenna_pair=False,
+        num_time_steps=None,
     ):
         self.calls.append(
             (
                 "allocate_cirs_memory",
                 list(ru_indices),
                 [list(indices) for indices in ue_indices_per_ru],
+                write_cir_angles,
                 is_full_antenna_pair,
                 num_time_steps,
             )
@@ -79,6 +87,9 @@ class FakeDigitalTwinClient:
             num_time_steps=1,
             total_values_bytes=128,
             total_delays_bytes=64,
+            total_angles_of_departure_bytes=64 if write_cir_angles else 0,
+            total_angles_of_arrival_bytes=64 if write_cir_angles else 0,
+            validate_angles_allocation=write_cir_angles,
             ru_indices_per_ts=[list(ru_indices)],
             temporal_indices=[],
         )
@@ -89,6 +100,9 @@ class FakeDigitalTwinClient:
 
     def to_numpy(self, allocation, temporal_idx, ru_idx, data_type):
         self.calls.append(("to_numpy", temporal_idx, ru_idx, data_type))
+        if data_type in ("angles_of_departure", "angles_of_arrival"):
+            if not allocation.validate_angles_allocation:
+                raise RuntimeError("CIR angles are unavailable for this allocation")
         if data_type == "values":
             return np.ones((1, 1, 1, 1, 1, 1, 1, 1, 2), dtype=np.complex64)
         if data_type == "delays":
@@ -101,11 +115,17 @@ class FakeDigitalTwinClient:
         self.calls.append(("to_numpy_all_cir",))
         slot = allocation.temporal_indices[0] if allocation.temporal_indices else 0
         ru = allocation.ru_indices_per_ts[0][0] if allocation.ru_indices_per_ts else 0
+        has_angles = allocation.validate_angles_allocation
+        angle_dict = (
+            {slot: {ru: np.ones((1, 1, 1, 1, 1, 1, 2, 2), dtype=np.float32)}}
+            if has_angles
+            else {}
+        )
         return {
             "values": {slot: {ru: np.ones((1, 1, 1, 1, 1, 1, 1, 1, 2), dtype=np.complex64)}},
             "delays": {slot: {ru: np.ones((1, 1, 1, 1, 1, 1, 2), dtype=np.float32)}},
-            "angles_of_departure": {slot: {ru: np.ones((1, 1, 1, 1, 1, 1, 2, 2), dtype=np.float32)}},
-            "angles_of_arrival": {slot: {ru: np.ones((1, 1, 1, 1, 1, 1, 2, 2), dtype=np.float32)}},
+            "angles_of_departure": angle_dict,
+            "angles_of_arrival": dict(angle_dict),
         }
 
     def deallocate_cirs_memory(self, allocation):
@@ -117,13 +137,13 @@ class FakeDigitalTwinClient:
 
 def install_fake_dt_client(monkeypatch):
     FakeDigitalTwinClient.instances = []
-    fake_module = types.ModuleType("dt_client")
+    fake_module = types.ModuleType("aodt_client")
     fake_module.DigitalTwinClient = FakeDigitalTwinClient
     fake_module.SlotIndex = FakeTemporalIndex
     fake_module.SlotIndices = list
     fake_module.TimeStepIndex = FakeTemporalIndex
     fake_module.TimeStepIndices = list
-    monkeypatch.setitem(sys.modules, "dt_client", fake_module)
+    monkeypatch.setitem(sys.modules, "aodt_client", fake_module)
     return fake_module
 
 
@@ -145,9 +165,10 @@ def build_example_client_args(tmp_path):
         sim_id="standalone-test",
         s3_endpoint="",
         s3_bucket="aerial-data",
-        s3_provider="minio",
-        s3_access_key="minioadmin",
-        s3_secret_key="minioadmin",
+        s3_provider="s3compatible",
+        s3_access_key="aodtadmin",
+        s3_secret_key="aodtadmin",
+        s3_region="us-east-1",
         iceberg_uri="",
         iceberg_catalog_type="rest",
     )
@@ -164,9 +185,10 @@ def test_gen_example_yaml_string_returns_expected_sections(monkeypatch):
         s3=module.S3Args(
             s3_endpoint="http://localhost:9002",
             s3_bucket="aerial-data",
-            s3_provider="minio",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_provider="s3compatible",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
+            s3_region="us-east-1",
         ),
         iceberg=module.IcebergArgs(),
     )
@@ -239,7 +261,9 @@ def test_to_numpy_angles_returns_correct_shape(monkeypatch):
     install_fake_dt_client(monkeypatch)
 
     client = FakeDigitalTwinClient("127.0.0.1:50051")
-    alloc = client.allocate_cirs_memory([0], [[0, 1]], True, 1)
+    alloc = client.allocate_cirs_memory(
+        [0], [[0, 1]], write_cir_angles=True, is_full_antenna_pair=True, num_time_steps=1
+    )
     client.get_cirs(alloc, 0, FakeTemporalIndex(0))
 
     aod = client.to_numpy(alloc, 0, 0, "angles_of_departure")
@@ -259,7 +283,9 @@ def test_to_numpy_all_cir_includes_angles(monkeypatch):
     install_fake_dt_client(monkeypatch)
 
     client = FakeDigitalTwinClient("127.0.0.1:50051")
-    alloc = client.allocate_cirs_memory([0], [[0]], True, 1)
+    alloc = client.allocate_cirs_memory(
+        [0], [[0]], write_cir_angles=True, is_full_antenna_pair=True, num_time_steps=1
+    )
     client.get_cirs(alloc, 0, FakeTemporalIndex(0))
 
     cir = client.to_numpy_all_cir(alloc)
@@ -277,3 +303,34 @@ def test_to_numpy_all_cir_includes_angles(monkeypatch):
     assert aoa.dtype == np.float32
     assert aod.shape[-1] == 2
     assert aoa.shape[-1] == 2
+
+
+def test_to_numpy_raises_when_angles_absent(monkeypatch):
+    """Individual angle access raises when the allocation omitted CIR angles."""
+    install_fake_dt_client(monkeypatch)
+
+    client = FakeDigitalTwinClient("127.0.0.1:50051")
+    alloc = client.allocate_cirs_memory(
+        [0], [[0]], write_cir_angles=False, is_full_antenna_pair=True, num_time_steps=1
+    )
+    client.get_cirs(alloc, 0, FakeTemporalIndex(0))
+
+    with pytest.raises(RuntimeError, match="CIR angles are unavailable"):
+        client.to_numpy(alloc, 0, 0, "angles_of_departure")
+
+
+def test_to_numpy_all_cir_keeps_empty_angle_dicts_when_absent(monkeypatch):
+    """Bulk conversion retains angle keys as empty dictionaries when absent."""
+    install_fake_dt_client(monkeypatch)
+
+    client = FakeDigitalTwinClient("127.0.0.1:50051")
+    alloc = client.allocate_cirs_memory(
+        [0], [[0]], write_cir_angles=False, is_full_antenna_pair=True, num_time_steps=1
+    )
+    client.get_cirs(alloc, 0, FakeTemporalIndex(0))
+
+    cir = client.to_numpy_all_cir(alloc)
+    assert cir["angles_of_departure"] == {}
+    assert cir["angles_of_arrival"] == {}
+    assert "values" in cir
+    assert "delays" in cir

@@ -35,8 +35,8 @@ class BeamformingCodebookCSV:
     horizontal_num: int
     vertical_num: int
     dual_polarized: bool
-    horizontal_spacing: float
-    vertical_spacing: float
+    horizontal_spacing: float  # millimetres, as the antenna panel files state it
+    vertical_spacing: float  # millimetres
     frequency_hz: float
     beams: List[Tuple[int, float, float]] = field(default_factory=list)
 
@@ -48,6 +48,15 @@ class BeamformingCodebookCSV:
             else SINGLE_POLARIZATION_COUNT
         )
         return self.horizontal_num * self.vertical_num * pol_count
+
+
+def _parse_bool(value: str) -> bool:
+    """Parse ``True`` / ``False`` exactly, the spelling the antenna panel files use."""
+    if value == "True":
+        return True
+    if value == "False":
+        return False
+    raise ValueError(f"DualPolarized must be True or False, got {value!r}")
 
 
 def _parse_header_kv(line: str) -> Tuple[str, str]:
@@ -118,8 +127,7 @@ def _parse_codebook_csv_lines(
     missing = [k for k in CODEBOOK_REQUIRED_HEADER_KEYS if k not in header]
     if missing:
         raise ValueError(
-            f"codebook CSV {source_label} missing required header keys: "
-            f"{missing}"
+            f"codebook CSV {source_label} missing required header keys: " f"{missing}"
         )
     if not beams:
         raise ValueError(f"codebook CSV {source_label} has no beam rows")
@@ -127,7 +135,7 @@ def _parse_codebook_csv_lines(
     codebook = BeamformingCodebookCSV(
         horizontal_num=int(header[CODEBOOK_HEADER_HORIZONTAL_ELEMENTS]),
         vertical_num=int(header[CODEBOOK_HEADER_VERTICAL_ELEMENTS]),
-        dual_polarized=bool(int(header[CODEBOOK_HEADER_DUAL_POLARIZED])),
+        dual_polarized=_parse_bool(header[CODEBOOK_HEADER_DUAL_POLARIZED]),
         horizontal_spacing=float(header[CODEBOOK_HEADER_HORIZONTAL_SPACING]),
         vertical_spacing=float(header[CODEBOOK_HEADER_VERTICAL_SPACING]),
         frequency_hz=float(header[CODEBOOK_HEADER_FREQUENCY_HZ]),
@@ -136,8 +144,7 @@ def _parse_codebook_csv_lines(
 
     if (
         ant_cols_expected >= 0
-        and (ant_cols_expected // CODEBOOK_COMPLEX_PAIR_SIZE)
-        != codebook.num_antennas
+        and (ant_cols_expected // CODEBOOK_COMPLEX_PAIR_SIZE) != codebook.num_antennas
     ):
         raise ValueError(
             f"codebook CSV {source_label}: Ant_* pair count "
@@ -149,7 +156,6 @@ def _parse_codebook_csv_lines(
 
     weights = np.array(weight_rows, dtype=np.complex64)
     return codebook, weights
-
 
 
 def parse_codebook_csv_text_with_weights(

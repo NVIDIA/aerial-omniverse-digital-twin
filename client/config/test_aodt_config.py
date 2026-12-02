@@ -7,6 +7,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Dict, List, Optional
 import tempfile
 import pytest
@@ -21,6 +22,7 @@ try:
         AntennaElement,
         DBTable,
         DiffusionModel,
+        TruncationScope,
         GeoTargets,
         Position,
         SimMode,
@@ -35,6 +37,7 @@ except ImportError as e:
     sys.exit(1)
 
 DEFAULT_SCENE = "test_data/maps/tokyo"
+RETIRED_SCENARIO_KEY = "sim_" + "is_full"
 
 
 # ==============================================================================
@@ -43,7 +46,6 @@ DEFAULT_SCENE = "test_data/maps/tokyo"
 
 
 def _assets_yml_text(
-    du: str = "assets_1_5/du.json",
     ru: str = "assets_1_5/gnb.json",
     ue: str = "assets_1_5/ue.json",
     materials: str = "assets_1_5/materials.json",
@@ -55,7 +57,6 @@ def _assets_yml_text(
 ) -> str:
     """Create assets.yml fixture text with standard asset paths."""
     return (
-        f"du: {du}\n"
         f"ru: {ru}\n"
         f"ue: {ue}\n"
         f"materials: {materials}\n"
@@ -98,7 +99,7 @@ def _make_config(
 
 def _make_s3_config(
     bucket: str = "parquet-export-test",
-    provider: str = "minio",
+    provider: str = "s3compatible",
     endpoint_url: str = "http://localhost:9002",
     access_key: str = "",
     secret_key: str = "",
@@ -128,13 +129,19 @@ def _minimal_import_yaml_string_with_residual_attr(
     """Render a minimal full YAML manually so quoting style is preserved.
     OmegaConf.save reformats scalars and may strip explicit quotes.
 
-    `section` must not be 'DUs' or 'UEs': the template hardcodes empty
-    blocks for those, so passing them would emit duplicate top-level keys
-    (yaml-cpp would silently use the second one and the residual fixture
-    would not take effect)."""
-    if section in ("DUs", "UEs"):
+    `section` must not collide with hardcoded blocks in this template
+    (Scenario, UEs, Materials, VegetationMaterials, Scatterers): passing
+    them would emit duplicate top-level keys (yaml-cpp would silently use
+    the second one and the residual fixture would not take effect)."""
+    if section in (
+        "Scenario",
+        "UEs",
+        "Materials",
+        "VegetationMaterials",
+        "Scatterers",
+    ):
         raise ValueError(
-            f"section={section!r} collides with hardcoded empty block in template"
+            f"section={section!r} collides with hardcoded block in template"
         )
     return f"""\
 db:
@@ -144,7 +151,7 @@ db:
   s3_config:
     bucket: maps
     endpoint_url: http://localhost:9002
-    provider: minio
+    provider: s3compatible
     region: us-east-1
 gis:
   scene:
@@ -157,7 +164,6 @@ sim:
     default: assets/scenario.json
     update:
       - attributes:
-          sim_is_full: false
           sim_simulation_mode: 0
           sim_batches: 1
           sim_duration: 1.0
@@ -168,10 +174,6 @@ sim:
           sim_em_max_num_paths_per_ant_pair: 500
           sim_em_rays: 500
           sim_em_fast_mode: false
-  DUs:
-    default: assets/du.json
-    add: []
-    update: []
   {section}:
     default: assets/x.json
     add:
@@ -247,7 +249,7 @@ def _minimal_import_tree() -> dict:
             "s3_config": {
                 "bucket": "maps",
                 "endpoint_url": "http://localhost:9002",
-                "provider": "minio",
+                "provider": "s3compatible",
                 "region": "us-east-1",
             },
         },
@@ -261,7 +263,6 @@ def _minimal_import_tree() -> dict:
                 "update": [
                     {
                         "attributes": {
-                            "sim_is_full": False,
                             "sim_simulation_mode": 0,
                             "sim_batches": 1,
                             "sim_duration": 1.0,
@@ -276,7 +277,6 @@ def _minimal_import_tree() -> dict:
                     }
                 ],
             },
-            "DUs": {"default": "assets/du.json", "add": [], "update": []},
             "RUs": {"default": "assets/gnb.json", "add": [], "update": []},
             "UEs": {"default": "assets/ue.json", "add": [], "update": []},
             "Materials": {"default": "assets/materials.json"},
@@ -453,11 +453,8 @@ def test_ru_position_serializes_expected_keys(
     config = _make_config()
     ru_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
     config.set_default_panel_ru(ru_panel)
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600.0)
-    du.set_position(Position.cartesian(0, 0, 100))
-    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600.0, du_id=1)
+    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600.0)
     ru.set_position(test_case.create_position())
-    config.add_du(du)
     config.add_ru(ru)
 
     pos = config.to_dict()["sim"]["RUs"]["add"][0]["position"]["pos"]
@@ -535,8 +532,8 @@ def test_panel_num_antennas(test_case: PanelTestCase) -> None:
     assert panel.dual_polarized == test_case.dual_polarized
 
 
-def test_du_setters() -> None:
-    """Test DU setters and properties."""
+def test_ru_waveform_setters() -> None:
+    """Test RU FFT/SCS defaults, YAML emission, and positive setters."""
     config = _make_config(DEFAULT_SCENE, SimMode.EM)
     ru_panel = Panel.create_panel(
         antenna_elements=[AntennaElement.Isotropic],
@@ -551,16 +548,125 @@ def test_du_setters() -> None:
     )
     config.set_default_panel_ru(ru_panel)  # Assigns panel_02
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-    assert du.id() == 1
-    assert du.frequency() == 3600
+    ru = Nodes.create_ru(ru_id=1)
+    assert ru.id() == 1
+    assert ru.fft_size() == 4096
+    assert ru.subcarrier_spacing() == 30.0
 
-    du.set_position(Position.cartesian(0, 0, 100))
-    du.set_fft_size(4096)
-    du.set_max_channel_bandwidth(100.0)
+    ru.set_position(Position.georef(35.66, 139.74))
+    config.add_ru(ru)
 
-    # Verify setters worked (position is verifiable via subsequent operations)
-    config.add_du(du)
+    ru_attrs = config.to_dict()["sim"]["RUs"]["update"][0]["attributes"]
+    assert ru_attrs["aerial_gnb_fft_size"] == 4096
+    assert ru_attrs["aerial_gnb_subcarrier_spacing"] == 30.0
+
+    with pytest.raises(ValueError, match="FFT size must be positive"):
+        ru.set_fft_size(0)
+    with pytest.raises(ValueError, match="FFT size must be positive"):
+        ru.set_fft_size(-1)
+    with pytest.raises(ValueError, match="subcarrier spacing must be positive"):
+        ru.set_subcarrier_spacing(0.0)
+    with pytest.raises(ValueError, match="subcarrier spacing must be positive"):
+        ru.set_subcarrier_spacing(-1.0)
+
+
+def test_create_ru_requires_waveform_arguments_by_keyword() -> None:
+    """Legacy fourth positional arguments must not become FFT sizes silently."""
+    ru = Nodes.create_ru(1, 3600.0, 43.0)
+    assert ru.fft_size() == 4096
+    assert ru.subcarrier_spacing() == 30.0
+
+    with pytest.raises(TypeError):
+        Nodes.create_ru(1, 3600.0, 43.0, 1)
+
+    narrowband_ru = Nodes.create_ru(
+        2,
+        3600.0,
+        43.0,
+        fft_size=1,
+        scs_khz=60.0,
+    )
+    assert narrowband_ru.fft_size() == 1
+    assert narrowband_ru.subcarrier_spacing() == 60.0
+
+
+@dataclass(frozen=True)
+class RUWaveformMismatchTestCase:
+    name: str
+    setter: str
+    value: int | float
+    expected_attribute: str
+
+
+RU_WAVEFORM_MISMATCH_TEST_CASES = [
+    RUWaveformMismatchTestCase(
+        "fft_size", "set_fft_size", 2048, "aerial_gnb_fft_size"
+    ),
+    RUWaveformMismatchTestCase(
+        "subcarrier_spacing",
+        "set_subcarrier_spacing",
+        60.0,
+        "aerial_gnb_subcarrier_spacing",
+    ),
+    RUWaveformMismatchTestCase(
+        "carrier_frequency",
+        "set_frequency",
+        3600.05,
+        "aerial_gnb_carrier_freq",
+    ),
+]
+
+
+def _make_two_ru_waveform_config(
+    frequency_mhz: float = 3600.0,
+    fft_size: int = 4096,
+    scs_khz: float = 30.0,
+) -> SimConfig:
+    config = _make_config()
+    panel = Panel.create_panel([AntennaElement.Isotropic], frequency_mhz)
+    config.set_default_panel_ru(panel)
+    for ru_id in (1, 2):
+        config.add_ru(
+            Nodes.create_ru(
+                ru_id=ru_id,
+                frequency_mhz=frequency_mhz,
+                fft_size=fft_size,
+                scs_khz=scs_khz,
+            )
+        )
+    return config
+
+
+@pytest.mark.parametrize(
+    "test_case",
+    RU_WAVEFORM_MISMATCH_TEST_CASES,
+    ids=[test_case.name for test_case in RU_WAVEFORM_MISMATCH_TEST_CASES],
+)
+def test_yaml_generation_rejects_inconsistent_typed_ru_waveform(
+    test_case: RUWaveformMismatchTestCase,
+) -> None:
+    config = _make_two_ru_waveform_config()
+    getattr(config.get_ru(2), test_case.setter)(test_case.value)
+
+    with pytest.raises(
+        RuntimeError,
+        match=rf"All RUs must share {test_case.expected_attribute}.*RU 1.*RU 2",
+    ):
+        config.to_dict()
+
+
+def test_yaml_generation_accepts_consistent_non_default_ru_waveform() -> None:
+    config = _make_two_ru_waveform_config(
+        frequency_mhz=3619.0, fft_size=256, scs_khz=60.0
+    )
+
+    updates = config.to_dict()["sim"]["RUs"]["update"]
+    assert len(updates) == 2
+    for update in updates:
+        attributes = update["attributes"]
+        assert attributes["aerial_gnb_carrier_freq"] == 3619.0
+        assert attributes["aerial_gnb_fft_size"] == 256
+        assert attributes["aerial_gnb_subcarrier_spacing"] == 60.0
 
 
 def test_ru_setters() -> None:
@@ -579,14 +685,11 @@ def test_ru_setters() -> None:
     )
     config.set_default_panel_ru(ru_panel)  # Assigns panel_02
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
-    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=1)
+    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0)
     assert ru.id() == 1
     assert ru.frequency() == 3600
-    assert ru.du_id() == 1
+    assert ru.fft_size() == 4096
+    assert ru.subcarrier_spacing() == 30.0
 
     ru.set_position(Position.georef(35.66, 139.74))
     ru.set_height(2.5)
@@ -603,13 +706,10 @@ def test_ru_ue_former_hardcoded_fields_are_editable_and_emitted() -> None:
     panel_ue = Panel.create_panel([AntennaElement.Isotropic], 3600)
     config.set_default_panel_ue(panel_ue)
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600)
-    du.set_position(Position.cartesian(0, 0, 10))
-    config.add_du(du)
-
-    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, du_id=1)
+    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600)
     ru.set_position(Position.georef(35.0, 139.0))
-    ru.set_du_manual_assign(False)
+    ru.set_fft_size(2048)
+    ru.set_subcarrier_spacing(15.0)
     config.add_ru(ru)
 
     ue = Nodes.create_ue(ue_id=1)
@@ -621,7 +721,8 @@ def test_ru_ue_former_hardcoded_fields_are_editable_and_emitted() -> None:
     d = config.to_dict()
     ru_attrs = d["sim"]["RUs"]["update"][0]["attributes"]
     ue_attrs = d["sim"]["UEs"]["update"][0]["attributes"]
-    assert ru_attrs["aerial_gnb_du_manual_assign"] is False
+    assert ru_attrs["aerial_gnb_fft_size"] == 2048
+    assert ru_attrs["aerial_gnb_subcarrier_spacing"] == 15.0
     assert ue_attrs["aerial_ue_initial_mech_azimuth"] == 12.5
     assert ue_attrs["aerial_ue_mech_tilt"] == 6.5
 
@@ -865,11 +966,7 @@ def test_add_ues_from_gpx() -> None:
     ru_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
     config.set_default_panel_ru(ru_panel)
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
-    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, du_id=1)
+    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600)
     ru.set_position(Position.georef(35.66, 139.74))
     config.add_ru(ru)
 
@@ -919,8 +1016,8 @@ def test_add_ues_from_gpx_errors() -> None:
         config.add_ues_from_gpx("/path.gpx", [5, 6])
 
 
-def test_get_du_ru_panel() -> None:
-    """Test mutable accessor methods get_du, get_ru, get_panel."""
+def test_get_ru_ue_panel() -> None:
+    """Test mutable accessor methods get_ru, get_ue, get_panel."""
     config = _make_config()
 
     ru_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
@@ -928,11 +1025,7 @@ def test_get_du_ru_panel() -> None:
     ue_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
     config.set_default_panel_ue(ue_panel)
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
-    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, du_id=1)
+    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600)
     ru.set_position(Position.georef(35.66, 139.74))
     config.add_ru(ru)
 
@@ -941,16 +1034,16 @@ def test_get_du_ru_panel() -> None:
     config.add_ue(ue)
 
     # Mutate via accessor
-    config.get_du(1).set_fft_size(2048)
+    config.get_ru(1).set_fft_size(2048)
+    config.get_ru(1).set_subcarrier_spacing(15.0)
     config.get_ru(1).set_radiated_power(50.0)
     config.get_ue(1).set_radiated_power(30.0)
 
     # Verify changes reflected in output
     config_dict = config.to_dict()
-    du_attrs = config_dict["sim"]["DUs"]["update"][0]["attributes"]
-    assert du_attrs["aerial_du_fft_size"] == 2048
-
     ru_attrs = config_dict["sim"]["RUs"]["update"][0]["attributes"]
+    assert ru_attrs["aerial_gnb_fft_size"] == 2048
+    assert ru_attrs["aerial_gnb_subcarrier_spacing"] == 15.0
     assert ru_attrs["aerial_gnb_radiated_power"] == 50.0
 
     ue_attrs = config_dict["sim"]["UEs"]["update"][0]["attributes"]
@@ -961,8 +1054,6 @@ def test_get_du_ru_panel() -> None:
         config.get_ue(999)
     with pytest.raises(RuntimeError, match="RU with ID 999 not found"):
         config.get_ru(999)
-    with pytest.raises(RuntimeError, match="DU with ID 999 not found"):
-        config.get_du(999)
     with pytest.raises(RuntimeError, match="Panel with ID 999 not found"):
         config.get_panel(999)
 
@@ -1024,15 +1115,6 @@ def test_validation_ue_without_waypoints() -> None:
         config.add_ue(ue)  # Should throw - no waypoints
 
 
-def test_validation_du_without_panel() -> None:
-    """Test that DU creation fails without default RU panel."""
-    with pytest.raises(RuntimeError, match="Default RU panel.*not found"):
-        config = _make_config(DEFAULT_SCENE, SimMode.EM)
-        # Don't set default panel
-        du = Nodes.create_du(du_id=1)
-        config.add_du(du)  # Should throw
-
-
 # ==============================================================================
 # Test 2: Asset Loading Tests (Python version of test_asset_loading.cpp)
 # ==============================================================================
@@ -1086,7 +1168,6 @@ def test_asset_loading_rejects_missing_vegetation_assets(tmp_path: Path) -> None
     """assets.yml must include the required vegetation_assets scalar key."""
     assets_file = tmp_path / "assets_missing_vegetation_assets.yml"
     assets_file.write_text(
-        "du: assets_1_5/du.json\n"
         "ru: assets_1_5/gnb.json\n"
         "ue: assets_1_5/ue.json\n"
         "materials: assets_1_5/materials.json\n"
@@ -1103,7 +1184,6 @@ def test_asset_loading_rejects_missing_vegetation_assets(tmp_path: Path) -> None
 @pytest.mark.parametrize(
     "asset_key",
     [
-        "du",
         "ru",
         "ue",
         "materials",
@@ -1120,7 +1200,6 @@ def test_asset_loading_rejects_non_json_asset_paths(
     """All asset file entries must point at .json files."""
     non_json_asset_path = "assets_1_5/not_json.txt"
     assets_yml_by_invalid_key = {
-        "du": _assets_yml_text(du=non_json_asset_path),
         "ru": _assets_yml_text(ru=non_json_asset_path),
         "ue": _assets_yml_text(ue=non_json_asset_path),
         "materials": _assets_yml_text(materials=non_json_asset_path),
@@ -1146,7 +1225,6 @@ def test_asset_paths_written_as_is(tmp_path: Path) -> None:
     config.set_simulation_id("test")
     config.set_s3_config(_make_s3_config())
     d = config.to_dict()
-    assert d["sim"]["DUs"]["default"] == "assets_1_5/du.json"
     assert d["sim"]["RUs"]["default"] == "assets_1_5/gnb.json"
     assert d["sim"]["Scatterers"]["default"] == "assets_1_5/car_small.json"
 
@@ -1210,11 +1288,11 @@ def test_from_yaml_file_imports_db_full_shape_and_clears_missing_defaults(tmp_pa
             "db_port": 19000,
             "db_author": "importer",
             "db_notes": "loaded from YAML",
-            "opt_in_tables": ["cirs", "telemetry"],
+            "opt_in_tables": ["cirs", "raypaths"],
             "s3_config": {
                 "bucket": "global-bucket",
-                "endpoint_url": "http://minio:9000",
-                "provider": "minio",
+                "endpoint_url": "http://local-s3:9000",
+                "provider": "s3compatible",
                 "region": "us-west-2",
                 "access_key": "ak",
                 "secret_key": "sk",
@@ -1228,7 +1306,7 @@ def test_from_yaml_file_imports_db_full_shape_and_clears_missing_defaults(tmp_pa
                     {
                         "bucket": "parquet-bucket",
                         "endpoint_url": "http://parquet:9000",
-                        "provider": "minio",
+                        "provider": "s3compatible",
                         "region": "us-east-2",
                         "access_key": "pak",
                         "secret_key": "psk",
@@ -1256,7 +1334,7 @@ def test_from_yaml_file_imports_db_full_shape_and_clears_missing_defaults(tmp_pa
     assert cfg["db"]["db_port"] == 19000
     assert cfg["db"]["db_author"] == "importer"
     assert cfg["db"]["db_notes"] == "loaded from YAML"
-    assert sorted(cfg["db"]["opt_in_tables"]) == ["cirs", "telemetry"]
+    assert sorted(cfg["db"]["opt_in_tables"]) == ["cirs", "raypaths"]
     assert "opt_in_tables_options" not in cfg["db"]
     assert cfg["db"]["s3_config"]["bucket"] == "global-bucket"
     assert cfg["db"]["s3_config"]["access_key"] == "ak"
@@ -1266,6 +1344,49 @@ def test_from_yaml_file_imports_db_full_shape_and_clears_missing_defaults(tmp_pa
     assert cfg["db"]["parquet_export"]["verify_exports"] is False
     assert cfg["db"]["parquet_export"]["s3_configs"][0]["nodes"] == ["node-a", "node-b"]
     assert cfg["db"]["parquet_export"]["iceberg"]["catalog_type"] == "rest"
+
+
+def test_db_worker_mode_emitted_and_imported(tmp_path: Path) -> None:
+    """set_db_worker_mode writes db.worker_mode and a re-import reads it."""
+    config = _make_config()
+    config.set_db_worker_mode("process")
+    assert config.get_db_worker_mode() == "process"
+
+    out = config.to_dict()
+    assert out["db"]["worker_mode"] == "process"
+    path = _write_import_yaml(tmp_path, out, "worker_mode.yml")
+    assert OmegaConf.load(str(path)).db.worker_mode == "process"
+
+    imported = SimConfig.from_yaml_file(str(path))
+    assert imported.get_db_worker_mode() == "process"
+    assert imported.to_dict()["db"]["worker_mode"] == "process"
+
+
+def test_db_worker_mode_absent_unless_set(tmp_path: Path) -> None:
+    """Without the setter the YAML has no db.worker_mode key."""
+    config = _make_config()
+    assert config.get_db_worker_mode() == ""
+    out = config.to_dict()
+    assert "worker_mode" not in out["db"]
+
+    path = _write_import_yaml(tmp_path, out, "no_worker_mode.yml")
+    imported = SimConfig.from_yaml_file(str(path))
+    assert imported.get_db_worker_mode() == ""
+    assert "worker_mode" not in imported.to_dict()["db"]
+
+
+def test_db_worker_mode_rejects_unknown_values(tmp_path: Path) -> None:
+    """Only "thread" and "process" are accepted, from the setter and a YAML."""
+    config = _make_config()
+    with pytest.raises(ValueError, match='"thread" or "process"'):
+        config.set_db_worker_mode("threads")
+    assert config.get_db_worker_mode() == ""
+
+    data = _minimal_import_tree()
+    data["db"]["worker_mode"] = "threads"
+    path = _write_import_yaml(tmp_path, data)
+    with pytest.raises(RuntimeError, match=r"\$\.db\.worker_mode"):
+        SimConfig.from_yaml_file(str(path))
 
 
 def test_from_yaml_file_defaults_missing_global_s3_region(tmp_path: Path) -> None:
@@ -1291,7 +1412,7 @@ def test_from_yaml_file_defaults_missing_parquet_s3_region_and_nodes(
             {
                 "bucket": "parquet-bucket",
                 "endpoint_url": "http://parquet:9000",
-                "provider": "minio",
+                "provider": "s3compatible",
             }
         ]
     }
@@ -1314,7 +1435,7 @@ def test_from_yaml_file_defaults_missing_parquet_export_scalars(
             {
                 "bucket": "parquet-bucket",
                 "endpoint_url": "http://parquet:9000",
-                "provider": "minio",
+                "provider": "s3compatible",
                 "region": "us-east-1",
                 "nodes": ["node1"],
                 "use_ssl": False,
@@ -1346,6 +1467,71 @@ def test_from_yaml_file_rejects_parquet_export_without_s3_configs(
 
     with pytest.raises(RuntimeError, match="parquet_export.s3_configs"):
         SimConfig.from_yaml_file(str(path))
+
+
+@dataclass
+class DeprecatedS3ProviderImportTestCase:
+    name: str
+    provider: str
+    in_parquet_export: bool
+    expected_path: str
+
+
+DEPRECATED_S3_PROVIDER_IMPORT_TEST_CASES = [
+    DeprecatedS3ProviderImportTestCase(
+        name="global_s3_config",
+        provider="minio",
+        in_parquet_export=False,
+        expected_path="$.db.s3_config.provider",
+    ),
+    DeprecatedS3ProviderImportTestCase(
+        name="global_s3_config_mixed_case",
+        provider="MinIO",
+        in_parquet_export=False,
+        expected_path="$.db.s3_config.provider",
+    ),
+    DeprecatedS3ProviderImportTestCase(
+        name="parquet_s3_config",
+        provider="minio",
+        in_parquet_export=True,
+        expected_path="$.db.parquet_export.s3_configs[0].provider",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "test_case",
+    DEPRECATED_S3_PROVIDER_IMPORT_TEST_CASES,
+    ids=[tc.name for tc in DEPRECATED_S3_PROVIDER_IMPORT_TEST_CASES],
+)
+def test_from_yaml_file_rejects_deprecated_s3_provider(
+    tmp_path: Path, test_case: DeprecatedS3ProviderImportTestCase
+) -> None:
+    data = _minimal_import_tree()
+    if test_case.in_parquet_export:
+        data["db"]["parquet_export"] = {
+            "s3_configs": [
+                {
+                    "bucket": "parquet-bucket",
+                    "endpoint_url": "http://minio:9000",
+                    "provider": test_case.provider,
+                }
+            ]
+        }
+    else:
+        data["db"]["s3_config"]["provider"] = test_case.provider
+    path = _write_import_yaml(tmp_path, data)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        SimConfig.from_yaml_file(str(path))
+
+    message = str(exc_info.value)
+    assert message.startswith(f"Failed to import YAML file '{path}'")
+    assert (
+        f"deprecated S3 provider '{test_case.provider}' detected at "
+        f"{test_case.expected_path}"
+    ) in message
+    assert "regenerate the YAML" in message
 
 
 def test_from_yaml_file_imports_gis_scene_vegetation_spawn_and_bbox(tmp_path: Path) -> None:
@@ -1499,12 +1685,11 @@ def test_from_yaml_file_rejects_active_vegetation_without_asset_path(
         SimConfig.from_yaml_file(str(path)).to_dict()
 
 
-def test_from_yaml_file_imports_scenario_and_infers_mode_from_sim_is_full(tmp_path: Path) -> None:
+def test_from_yaml_file_imports_scenario_timeline(tmp_path: Path) -> None:
     data = _minimal_import_tree()
     attrs = data["sim"]["Scenario"]["update"][0]["attributes"]
     attrs.update(
         {
-            "sim_is_full": False,
             "sim_simulation_mode": 1,
             "sim_batches": 3,
             "sim_slots_per_batch": 2,
@@ -1524,7 +1709,7 @@ def test_from_yaml_file_imports_scenario_and_infers_mode_from_sim_is_full(tmp_pa
 
     scenario_updates = out["sim"]["Scenario"]["update"]
     typed_attrs = scenario_updates[0]["attributes"]
-    assert typed_attrs["sim_is_full"] is False
+    assert RETIRED_SCENARIO_KEY not in typed_attrs
     assert typed_attrs["sim_simulation_mode"] == 0
     assert typed_attrs["sim_duration"] == 2.0
     assert typed_attrs["sim_interval"] == 0.5
@@ -1534,6 +1719,56 @@ def test_from_yaml_file_imports_scenario_and_infers_mode_from_sim_is_full(tmp_pa
         upd["attributes"].get("custom_scenario_key") == "keep-me"
         for upd in scenario_updates[1:]
     )
+
+
+# Three solver knobs that, like the other Scenario-attribute knobs, have no
+# builder method: a configuration file names them in a Scenario update group.
+DIFFRACTION_AND_DIFFUSE_KNOBS = {
+    "sim_em_keller_exact_children": 0,
+    "sim_em_diffraction_coefficient": 0,
+    "sim_em_diffuse_after_reflections": 2,
+}
+
+
+def _scenario_attribute_values(tree: dict) -> dict:
+    """Every attribute of every Scenario update group of an emitted tree."""
+    values: dict = {}
+    for update in tree["sim"]["Scenario"].get("update", []):
+        values.update(update.get("attributes", {}))
+    return values
+
+
+def test_diffraction_and_diffuse_knobs_left_out_stay_out(tmp_path: Path) -> None:
+    """A configuration that names none of the three emits none of them.
+
+    The server then keeps the solver's own defaults, so leaving a knob out
+    never pins a value.
+    """
+    knobs = set(DIFFRACTION_AND_DIFFUSE_KNOBS)
+    assert not knobs & set(_scenario_attribute_values(_make_config().to_dict()))
+
+    path = _write_import_yaml(tmp_path, _minimal_import_tree())
+    out = SimConfig.from_yaml_file(str(path)).to_dict()
+    assert not knobs & set(_scenario_attribute_values(out))
+
+
+def test_diffraction_and_diffuse_knobs_round_trip(tmp_path: Path) -> None:
+    """A configuration file that names the three re-emits them unchanged."""
+    data = _minimal_import_tree()
+    data["sim"]["Scenario"]["update"][0]["attributes"].update(
+        DIFFRACTION_AND_DIFFUSE_KNOBS
+    )
+    out = SimConfig.from_yaml_file(str(_write_import_yaml(tmp_path, data))).to_dict()
+    emitted = _scenario_attribute_values(out)
+    for key, value in DIFFRACTION_AND_DIFFUSE_KNOBS.items():
+        assert emitted[key] == value
+
+    again_path = _write_import_yaml(tmp_path, out, "import_again.yml")
+    again = _scenario_attribute_values(
+        SimConfig.from_yaml_file(str(again_path)).to_dict()
+    )
+    for key, value in DIFFRACTION_AND_DIFFUSE_KNOBS.items():
+        assert again[key] == value
 
 
 def test_from_yaml_file_rejects_invalid_scenario_simulation_mode(
@@ -1557,23 +1792,6 @@ def test_from_yaml_file_rejects_invalid_scenario_batches(
     path = _write_import_yaml(tmp_path, data)
 
     with pytest.raises(RuntimeError, match="sim_batches"):
-        SimConfig.from_yaml_file(str(path))
-
-
-def test_from_yaml_file_rejects_full_sim_with_duration_timeline(
-    tmp_path: Path,
-) -> None:
-    data = _minimal_import_tree()
-    attrs = data["sim"]["Scenario"]["update"][0]["attributes"]
-    attrs["sim_is_full"] = True
-    attrs["sim_simulation_mode"] = 0
-    attrs["sim_duration"] = 1.0
-    attrs["sim_interval"] = 1.0
-    attrs.pop("sim_slots_per_batch", None)
-    attrs.pop("sim_samples_per_slot", None)
-    path = _write_import_yaml(tmp_path, data)
-
-    with pytest.raises(RuntimeError, match="sim_is_full"):
         SimConfig.from_yaml_file(str(path))
 
 
@@ -1775,7 +1993,7 @@ def test_from_yaml_file_wildcard_panel_update_uses_concrete_file_ids_with_mixed_
             assert "reference_freq_mhz" not in upd.get("attributes", {}), upd
 
 
-def test_from_yaml_file_imports_du_ru_ue_known_attrs_waypoints_gpx_and_mutates(tmp_path: Path) -> None:
+def test_from_yaml_file_imports_ru_ue_known_attrs_waypoints_gpx_and_mutates(tmp_path: Path) -> None:
     data = _minimal_import_tree()
     data["sim"]["Panels"] = {
         "default": "assets/panels.json",
@@ -1797,23 +2015,6 @@ def test_from_yaml_file_imports_du_ru_ue_known_attrs_waypoints_gpx_and_mutates(t
             }
         ],
     }
-    data["sim"]["DUs"] = {
-        "default": "assets/du.json",
-        "add": [{"id": 1, "position": {"pos": {"x": 0.0, "y": 0.0, "z": 10.0}}}],
-        "update": [
-            {
-                "ids": [1],
-                "attributes": {
-                    "aerial_du_reference_freq": 3600.0,
-                    "aerial_du_num_antennas": 4,
-                    "aerial_du_fft_size": 2048,
-                    "aerial_du_subcarrier_spacing": 15.0,
-                    "aerial_du_max_channel_bandwidth": 80.0,
-                    "du_custom": "keep-du",
-                },
-            }
-        ],
-    }
     data["sim"]["RUs"] = {
         "default": "assets/gnb.json",
         "add": [{"id": 5, "position": {"pos": {"lat": 35.0, "lon": 139.0}}}],
@@ -1824,8 +2025,8 @@ def test_from_yaml_file_imports_du_ru_ue_known_attrs_waypoints_gpx_and_mutates(t
                     "aerial_gnb_carrier_freq": 3600.0,
                     "aerial_gnb_panel_type": 2,
                     "aerial_gnb_radiated_power": 45.0,
-                    "aerial_gnb_du_id": 1,
-                    "aerial_gnb_du_manual_assign": False,
+                    "aerial_gnb_fft_size": 2048,
+                    "aerial_gnb_subcarrier_spacing": 15.0,
                     "aerial_gnb_height": 12.0,
                     "aerial_gnb_mech_azimuth": 30.0,
                     "aerial_gnb_mech_tilt": 5.0,
@@ -1858,7 +2059,6 @@ def test_from_yaml_file_imports_du_ru_ue_known_attrs_waypoints_gpx_and_mutates(t
                     "aerial_ue_panel_type": 1,
                     "aerial_ue_radiated_power": 27.0,
                     "aerial_ue_manual": True,
-                    "aerial_ue_bler_target": 0.2,
                     "aerial_ue_initial_mech_azimuth": 11.0,
                     "aerial_ue_mech_tilt": 7.0,
                     "ue_custom": "keep-ue",
@@ -1875,7 +2075,8 @@ def test_from_yaml_file_imports_du_ru_ue_known_attrs_waypoints_gpx_and_mutates(t
 
     ru_attrs = out["sim"]["RUs"]["update"][0]["attributes"]
     assert ru_attrs["aerial_gnb_radiated_power"] == 50.0
-    assert ru_attrs["aerial_gnb_du_manual_assign"] is False
+    assert ru_attrs["aerial_gnb_fft_size"] == 2048
+    assert ru_attrs["aerial_gnb_subcarrier_spacing"] == 15.0
     assert any(upd["attributes"].get("ru_custom") == "keep-ru" for upd in out["sim"]["RUs"]["update"])
 
     ue_updates = out["sim"]["UEs"]["update"]
@@ -1940,14 +2141,12 @@ def test_from_yaml_file_collapses_wildcard_known_keys_but_preserves_unknown(tmp_
 def test_from_yaml_file_accepts_empty_add_for_typed_sections(tmp_path: Path) -> None:
     data = _minimal_import_tree()
     data["sim"]["Panels"] = {"default": "assets/panels.json", "add": [], "update": []}
-    data["sim"]["DUs"] = {"default": "assets/du.json", "add": [], "update": []}
     data["sim"]["RUs"] = {"default": "assets/gnb.json", "add": [], "update": []}
     data["sim"]["UEs"] = {"default": "assets/ue.json", "add": [], "update": []}
     path = _write_import_yaml(tmp_path, data)
 
     out = SimConfig.from_yaml_file(str(path)).to_dict()
 
-    assert "add" not in out["sim"]["DUs"]
     assert "add" not in out["sim"]["RUs"]
     assert "add" not in out["sim"]["UEs"]
 
@@ -2048,7 +2247,7 @@ def test_from_yaml_file_rejects_scatterers_add_or_update(
         SimConfig.from_yaml_file(str(path))
 
 
-@pytest.mark.parametrize("section", ["DUs", "RUs", "UEs"])
+@pytest.mark.parametrize("section", ["RUs", "UEs"])
 def test_from_yaml_file_rejects_duplicate_add_ids(tmp_path: Path, section: str) -> None:
     data = _minimal_import_tree()
     data["sim"][section] = {
@@ -2062,7 +2261,7 @@ def test_from_yaml_file_rejects_duplicate_add_ids(tmp_path: Path, section: str) 
         SimConfig.from_yaml_file(str(path))
 
 
-@pytest.mark.parametrize("section", ["DUs", "RUs", "UEs"])
+@pytest.mark.parametrize("section", ["RUs", "UEs"])
 def test_from_yaml_file_rejects_mixed_wildcard_and_concrete_ids(
     tmp_path: Path, section: str
 ) -> None:
@@ -2196,22 +2395,6 @@ def test_from_yaml_file_later_update_group_wins_for_duplicate_known_key(
         "add": [{"id": 2}],
         "update": [{"ids": [2], "attributes": panel_attrs}],
     }
-    data["sim"]["DUs"] = {
-        "default": "assets/du.json",
-        "add": [{"id": 1, "position": {"pos": {"x": 0.0, "y": 0.0, "z": 10.0}}}],
-        "update": [
-            {
-                "ids": [1],
-                "attributes": {
-                    "aerial_du_reference_freq": 3600.0,
-                    "aerial_du_num_antennas": 4,
-                    "aerial_du_fft_size": 2048,
-                    "aerial_du_subcarrier_spacing": 30.0,
-                    "aerial_du_max_channel_bandwidth": 80.0,
-                },
-            }
-        ],
-    }
     data["sim"]["RUs"] = {
         "default": "assets/gnb.json",
         "add": [{"id": 5, "position": {"pos": {"lat": 35.0, "lon": 139.0}}}],
@@ -2222,7 +2405,8 @@ def test_from_yaml_file_later_update_group_wins_for_duplicate_known_key(
                     "aerial_gnb_carrier_freq": 3600.0,
                     "aerial_gnb_panel_type": 2,
                     "aerial_gnb_radiated_power": 40.0,  # earlier
-                    "aerial_gnb_du_id": 1,
+                    "aerial_gnb_fft_size": 4096,
+                    "aerial_gnb_subcarrier_spacing": 30.0,
                 },
             },
             {
@@ -2254,9 +2438,8 @@ def test_from_yaml_file_drops_orphan_known_keys_for_unmatched_update_ids(
     its known keys as residual — they would shadow later API additions on
     emit. See Implementer Pitfall #7.
 
-    Fixture must satisfy `addRU` prerequisites (sim_config.hpp:480-491):
-    panel id 2 (the default `m_defaultPanelRU`) with matching frequency and
-    matching antenna count, plus DU id 1.
+    Fixture must satisfy `addRU` prerequisites (sim_config.hpp): panel id 2
+    (the default `m_defaultPanelRU`) with matching frequency.
     """
     data = _minimal_import_tree()
     panel_attrs = {
@@ -2269,27 +2452,11 @@ def test_from_yaml_file_drops_orphan_known_keys_for_unmatched_update_ids(
         "dual_polarized": True,
         "antenna_roll_angle_first_polz_degree": 0.0,
         "antenna_roll_angle_second_polz_degree": 90.0,
-    }  # 1 * 2 * 2 (dual pol) = 4 antennas, matches DU's defaultNumAntennasDU=4
+    }  # 1 * 2 * 2 (dual pol) = 4 antennas
     data["sim"]["Panels"] = {
         "default": "assets/panels.json",
         "add": [{"id": 2}],
         "update": [{"ids": [2], "attributes": panel_attrs}],
-    }
-    data["sim"]["DUs"] = {
-        "default": "assets/du.json",
-        "add": [{"id": 1, "position": {"pos": {"x": 0.0, "y": 0.0, "z": 10.0}}}],
-        "update": [
-            {
-                "ids": [1],
-                "attributes": {
-                    "aerial_du_reference_freq": 3600.0,
-                    "aerial_du_num_antennas": 4,
-                    "aerial_du_fft_size": 2048,
-                    "aerial_du_subcarrier_spacing": 30.0,
-                    "aerial_du_max_channel_bandwidth": 80.0,
-                },
-            }
-        ],
     }
     data["sim"]["RUs"] = {
         "default": "assets/gnb.json",
@@ -2307,7 +2474,7 @@ def test_from_yaml_file_drops_orphan_known_keys_for_unmatched_update_ids(
     path = _write_import_yaml(tmp_path, data)
 
     cfg = SimConfig.from_yaml_file(str(path))
-    cfg.add_ru(Nodes.create_ru(99, 3600, 27.0, du_id=1))
+    cfg.add_ru(Nodes.create_ru(99, 3600, 27.0))
     out = cfg.to_dict()
 
     ru_updates = out["sim"]["RUs"]["update"]
@@ -2343,10 +2510,7 @@ def test_from_yaml_file_generated_full_config_imports_mutates_and_reemits(tmp_pa
     original.add_spawn_zone([Position.georef(35.0, 139.0), Position.georef(35.1, 139.0), Position.georef(35.1, 139.1)])
     original.set_bbox_window([Position.georef(35.0, 139.0), Position.georef(35.2, 139.2)])
 
-    du = Nodes.create_du(1, 3600)
-    du.set_position(Position.cartesian(0, 0, 10))
-    original.add_du(du)
-    ru = Nodes.create_ru(1, 3600, 43.0, 1)
+    ru = Nodes.create_ru(1, 3600, 43.0)
     ru.set_position(Position.georef(35.0, 139.0))
     original.add_ru(ru)
     ue = Nodes.create_ue(1, 26.0)
@@ -2358,7 +2522,7 @@ def test_from_yaml_file_generated_full_config_imports_mutates_and_reemits(tmp_pa
     imported = SimConfig.from_yaml_file(str(path))
     imported.get_ru(1).set_radiated_power(51.0)
     imported.get_ue(1).set_radiated_power(32.0)
-    imported.add_ru(Nodes.create_ru(2, 3600, 44.0, 1))
+    imported.add_ru(Nodes.create_ru(2, 3600, 44.0))
     ue2 = Nodes.create_ue(2, 28.0)
     ue2.add_waypoint(Position.georef(35.2, 139.2))
     imported.add_ue(ue2)
@@ -2378,9 +2542,10 @@ def test_from_yaml_file_generated_full_config_imports_mutates_and_reemits(tmp_pa
     assert out["db"]["parquet_export"]["timesteps_per_file"] == 16
     assert out["gis"]["spawn_zone"] is not None
     assert out["gis"]["bbox_window"] is not None
-    # DU update passthrough is exercised by import via _find_update_by_ids.
-    du_attrs = _find_update_by_ids(out["sim"]["DUs"], [1])
-    assert du_attrs.get("aerial_du_reference_freq") == 3600.0
+    # RU waveform passthrough is exercised by import via _find_update_by_ids.
+    ru_attrs = _find_update_by_ids(out["sim"]["RUs"], [1])
+    assert ru_attrs.get("aerial_gnb_fft_size") == 4096
+    assert ru_attrs.get("aerial_gnb_subcarrier_spacing") == 30.0
 
     emit1_path = _write_import_yaml(tmp_path, out, "generated_emit1.yml")
     emit2 = SimConfig.from_yaml_file(str(emit1_path)).to_dict()
@@ -2408,11 +2573,11 @@ def test_from_yaml_file_double_round_trips_generated_example(tmp_path: Path) -> 
         scene="maps/tokyo",
         asset_config=str(Path(__file__).parents[1] / "examples" / "example_client_assets.yml"),
         s3=example.S3Args(
-            s3_endpoint="http://minio:9000",
+            s3_endpoint="http://local-s3:9000",
             s3_bucket="aerial-data",
-            s3_provider="minio",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_provider="s3compatible",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
         ),
         sim_id="example_sim",
         output_file="",
@@ -2445,10 +2610,8 @@ class FullIntegrationTestCase:  # type: ignore[misc] # pylint: disable=too-many-
     """Test case for full integration testing."""
 
     name: str
-    mode: SimMode
     num_batches: int
     num_panels: int
-    num_dus: int
     num_rus: int
     num_ues: int
     duration: Optional[float]
@@ -2459,11 +2622,9 @@ class FullIntegrationTestCase:  # type: ignore[misc] # pylint: disable=too-many-
 
 FULL_INTEGRATION_TEST_CASES = [
     FullIntegrationTestCase(
-        name="em_mode_single_network",
-        mode=SimMode.EM,
+        name="duration_mode_single_network",
         num_batches=1,
         num_panels=2,
-        num_dus=1,
         num_rus=1,
         num_ues=1,
         duration=10.0,
@@ -2472,17 +2633,26 @@ FULL_INTEGRATION_TEST_CASES = [
         use_seed=True,
     ),
     FullIntegrationTestCase(
-        name="em_mode_multi_ue",
-        mode=SimMode.EM,
+        name="duration_mode_multi_ue",
         num_batches=2,
         num_panels=2,
-        num_dus=1,
         num_rus=2,
         num_ues=3,
         duration=5.0,
         interval=0.05,
         slots_per_batch=None,
         use_seed=False,
+    ),
+    FullIntegrationTestCase(
+        name="slot_mode_single_network",
+        num_batches=2,
+        num_panels=2,
+        num_rus=1,
+        num_ues=1,
+        duration=None,
+        interval=None,
+        slots_per_batch=10,
+        use_seed=True,
     ),
 ]
 
@@ -2500,7 +2670,7 @@ def test_full_integration(  # noqa: C901, E501 # pylint: disable=too-many-branch
 
     Steps:
     1. Create SimConfig and configure
-    2. Create network elements (panels, DUs, RUs, UEs)
+    2. Create network elements (panels, RUs, UEs)
     3. Generate YAML to tmpdir
     4. Load with OmegaConf
     5. Validate Dict structure
@@ -2508,10 +2678,10 @@ def test_full_integration(  # noqa: C901, E501 # pylint: disable=too-many-branch
     # Step 1: Create and configure
     output_file = tmp_path / "test_config.yml"
 
-    config = _make_config(DEFAULT_SCENE, test_case.mode)
+    config = _make_config(DEFAULT_SCENE, SimMode.EM)
     config.set_num_batches(test_case.num_batches)
 
-    if test_case.mode == SimMode.EM:
+    if test_case.slots_per_batch is None:
         config.set_timeline(
             duration=test_case.duration,
             interval=test_case.interval,
@@ -2544,16 +2714,10 @@ def test_full_integration(  # noqa: C901, E501 # pylint: disable=too-many-branch
         config.set_default_panel_ru(panels[1])
         config.set_default_panel_ue(panels[0])
 
-    # Create DUs
-    for i in range(test_case.num_dus):
-        du = Nodes.create_du(du_id=i + 1, frequency_mhz=3600, scs_khz=30.0)
-        du.set_position(Position.cartesian(0, 0, 100 + i * 10))
-        config.add_du(du)
-
     # Create RUs
     for i in range(test_case.num_rus):
         ru = Nodes.create_ru(
-            ru_id=i + 1, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=1
+            ru_id=i + 1, frequency_mhz=3600, radiated_power_dbm=43.0
         )
         ru.set_position(Position.georef(35.66 + i * 0.001, 139.74 + i * 0.001))
         ru.set_height(2.5 + i)
@@ -2603,13 +2767,12 @@ def test_full_integration(  # noqa: C901, E501 # pylint: disable=too-many-branch
     scenario_attrs = dict(scenario["update"][0]["attributes"])
     assert "sim_batches" in scenario_attrs
     assert scenario_attrs["sim_batches"] == test_case.num_batches
+    assert RETIRED_SCENARIO_KEY not in scenario_attrs
 
-    if test_case.mode == SimMode.EM:
-        assert scenario_attrs["sim_is_full"] is False
+    if test_case.slots_per_batch is None:
         assert "sim_duration" in scenario_attrs
         assert "sim_interval" in scenario_attrs
     else:
-        assert scenario_attrs["sim_is_full"] is True
         assert "sim_slots_per_batch" in scenario_attrs
 
     # Check Panels
@@ -2624,25 +2787,6 @@ def test_full_integration(  # noqa: C901, E501 # pylint: disable=too-many-branch
             panel_attrs = panel_update["attributes"]
             assert "reference_freq_mhz" in panel_attrs
             assert panel_attrs["reference_freq_mhz"] == 3600
-
-    # Check DUs
-    if test_case.num_dus > 0:
-        assert "DUs" in sim_section
-        dus_section = sim_section["DUs"]
-        assert "add" in dus_section
-        assert "update" in dus_section
-        assert "default" in dus_section
-
-        # Verify each DU has position
-        assert len(dus_section["add"]) == test_case.num_dus
-        for du_add in dus_section["add"]:
-            assert "id" in du_add
-            assert "position" in du_add  # Critical: DU must have position
-            position = du_add["position"]
-            assert "pos" in position
-            assert "x" in position["pos"]
-            assert "y" in position["pos"]
-            assert "z" in position["pos"]
 
     # Check RUs
     if test_case.num_rus > 0:
@@ -2660,6 +2804,11 @@ def test_full_integration(  # noqa: C901, E501 # pylint: disable=too-many-branch
             assert "pos" in position
             assert "lat" in position["pos"]
             assert "lon" in position["pos"]
+
+        for ru_update in rus_section["update"]:
+            ru_attrs = ru_update["attributes"]
+            assert ru_attrs["aerial_gnb_fft_size"] == 4096
+            assert ru_attrs["aerial_gnb_subcarrier_spacing"] == 30.0
 
     # Check UEs
     if test_case.num_ues > 0:
@@ -2722,13 +2871,8 @@ def test_complete_workflow() -> None:
     config.set_default_panel_ru(ru_panel)
     config.set_default_panel_ue(ue_panel)
 
-    # Create DU
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
     # Create RU
-    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=1)
+    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0)
     ru.set_position(Position.georef(35.66356389841298, 139.74686323425487))
     ru.set_height(2.5)
     ru.set_mech_azimuth(0.0)
@@ -2759,7 +2903,6 @@ def test_complete_workflow() -> None:
     sim = config_dict["sim"]
     assert "Scenario" in sim
     assert "Panels" in sim
-    assert "DUs" in sim
     assert "RUs" in sim
     assert "UEs" in sim
     assert "Materials" in sim
@@ -2770,7 +2913,7 @@ def test_complete_workflow() -> None:
     assert "update" in scenario
     scenario_attrs = scenario["update"][0]["attributes"]
     assert scenario_attrs["sim_batches"] == 1
-    assert scenario_attrs["sim_is_full"] is False  # EM mode
+    assert RETIRED_SCENARIO_KEY not in scenario_attrs
     assert scenario_attrs["sim_duration"] == 10.0
     assert scenario_attrs["sim_interval"] == 0.1
     assert scenario_attrs["sim_is_seeded"] is True
@@ -2779,17 +2922,7 @@ def test_complete_workflow() -> None:
     # Validate Panels
     assert len(sim["Panels"]["update"]) == 2
 
-    # Validate DU has position
-    du_section = sim["DUs"]
-    assert len(du_section["add"]) == 1
-    du_add = du_section["add"][0]
-    assert du_add["id"] == 1
-    assert "position" in du_add
-    assert du_add["position"]["pos"]["x"] == 0
-    assert du_add["position"]["pos"]["y"] == 0
-    assert du_add["position"]["pos"]["z"] == 100
-
-    # Validate RU has position
+    # Validate RU has position and waveform keys
     ru_section = sim["RUs"]
     assert len(ru_section["add"]) == 1
     ru_add = ru_section["add"][0]
@@ -2797,6 +2930,9 @@ def test_complete_workflow() -> None:
     assert "position" in ru_add
     assert "lat" in ru_add["position"]["pos"]
     assert "lon" in ru_add["position"]["pos"]
+    ru_attrs = ru_section["update"][0]["attributes"]
+    assert ru_attrs["aerial_gnb_fft_size"] == 4096
+    assert ru_attrs["aerial_gnb_subcarrier_spacing"] == 30.0
 
     # Validate UE has waypoints
     ue_section = sim["UEs"]
@@ -2817,29 +2953,27 @@ def test_complete_workflow() -> None:
         assert "arrival_time" not in wp
 
 
-def test_config_modes() -> None:
-    """Test EM vs RAN mode differences."""
-    # EM mode
-    em_config = _make_config(mode=SimMode.EM)
-    em_config.set_timeline(duration=10.0, interval=0.1)
-    em_config.set_num_batches(1)
+def test_timeline_modes() -> None:
+    """Test duration/interval and slot/symbol timeline modes."""
+    duration_config = _make_config(mode=SimMode.EM)
+    duration_config.set_timeline(duration=10.0, interval=0.1)
+    duration_config.set_num_batches(1)
 
-    em_dict = em_config.to_dict()
-    em_scenario_attrs = em_dict["sim"]["Scenario"]["update"][0]["attributes"]
-    assert em_scenario_attrs["sim_is_full"] is False
-    assert em_scenario_attrs["sim_simulation_mode"] == 0
-    assert "sim_duration" in em_scenario_attrs
+    duration_dict = duration_config.to_dict()
+    duration_attrs = duration_dict["sim"]["Scenario"]["update"][0]["attributes"]
+    assert RETIRED_SCENARIO_KEY not in duration_attrs
+    assert duration_attrs["sim_simulation_mode"] == 0
+    assert "sim_duration" in duration_attrs
 
-    # RAN mode
-    ran_config = _make_config(mode=SimMode.RAN)
-    ran_config.set_timeline(slots_per_batch=10, realizations_per_slot=1)
-    ran_config.set_num_batches(2)
+    slot_config = _make_config(mode=SimMode.EM)
+    slot_config.set_timeline(slots_per_batch=10, realizations_per_slot=1)
+    slot_config.set_num_batches(2)
 
-    ran_dict = ran_config.to_dict()
-    ran_scenario_attrs = ran_dict["sim"]["Scenario"]["update"][0]["attributes"]
-    assert ran_scenario_attrs["sim_is_full"] is True
-    assert ran_scenario_attrs["sim_simulation_mode"] == 1
-    assert "sim_slots_per_batch" in ran_scenario_attrs
+    slot_dict = slot_config.to_dict()
+    slot_attrs = slot_dict["sim"]["Scenario"]["update"][0]["attributes"]
+    assert RETIRED_SCENARIO_KEY not in slot_attrs
+    assert slot_attrs["sim_simulation_mode"] == 1
+    assert "sim_slots_per_batch" in slot_attrs
 
 
 def test_channel_models() -> None:
@@ -2858,6 +2992,24 @@ def test_channel_models() -> None:
     cfrs_dict = cfrs_config.to_dict()
     cfrs_scenario = cfrs_dict["sim"]["Scenario"]["update"][0]["attributes"]
     assert cfrs_scenario["sim_enable_wideband"] is True
+
+
+def test_opt_in_tables_default_empty() -> None:
+    """GPU-only configs emit an empty persist allow-list."""
+    config = _make_config()
+    tables = config.to_dict()["db"]["opt_in_tables"]
+    assert tables == []
+
+
+def test_clear_opt_in_tables() -> None:
+    """clear_opt_in_tables removes previously added result tables."""
+    config = _make_config()
+    config.add_tables_to_db(DBTable.CIRS)
+    config.add_tables_to_db(DBTable.RAYPATHS)
+    assert sorted(config.to_dict()["db"]["opt_in_tables"]) == ["cirs", "raypaths"]
+
+    config.clear_opt_in_tables()
+    assert config.to_dict()["db"]["opt_in_tables"] == []
 
 
 def test_procedural_ues_and_urban_mobility() -> None:
@@ -3051,15 +3203,11 @@ def _build_small_network_config() -> SimConfig:
     config.set_default_panel_ru(ru_panel)
     config.set_default_panel_ue(ue_panel)
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
-    ru1 = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=1)
+    ru1 = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0)
     ru1.set_position(Position.cartesian(10, 0, 20))
     config.add_ru(ru1)
 
-    ru2 = Nodes.create_ru(ru_id=2, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=1)
+    ru2 = Nodes.create_ru(ru_id=2, frequency_mhz=3600, radiated_power_dbm=43.0)
     ru2.set_position(Position.cartesian(20, 0, 20))
     config.add_ru(ru2)
 
@@ -3378,7 +3526,7 @@ def test_default_key_emitted_not_asset() -> None:
 
     # Panels is only emitted when non-empty, so exclude it here.
     for section_name in ["Materials", "VegetationMaterials", "Scatterers",
-                         "Scenario", "DUs", "RUs", "UEs"]:
+                         "Scenario", "RUs", "UEs"]:
         assert section_name in sim, f"{section_name} missing from sim"
         section = sim[section_name]
         assert "default" in section, f"{section_name} missing 'default' key"
@@ -3432,6 +3580,112 @@ def test_top_level_calibration_api() -> None:
     ]
     assert cal["timeline"] == {"start": 0, "step": 1, "end": None}
     assert cal["output"] == {"folder_key": "runs/calibration_example"}
+
+
+def test_calibration_codebook_emits_beams_section() -> None:
+    """set_calibration_codebook lands under cal.beams.codebook.path, absent otherwise."""
+    config = _make_config(DEFAULT_SCENE, SimMode.EM)
+    config.set_simulation_id("test")
+    config.set_calibration_targets(
+        materials=True, veg_materials=False, rus=False, rus_beams=False, ues=False
+    )
+    config.add_calibration_measurement(
+        ru_id=1, ue_id=1, measurement_file="/opt/nvidia/aodt_sim/ru1_ue1.csv"
+    )
+    config.set_calibration_output("runs/codebook_run")
+    assert "beams" not in config.to_dict()["cal"]
+
+    config.set_calibration_codebook("codebooks/RU_codebook.csv")
+    assert config.to_dict()["cal"]["beams"] == {
+        "codebook": {"path": "codebooks/RU_codebook.csv"}
+    }
+    with pytest.raises(ValueError):
+        config.set_calibration_codebook("")
+
+
+def _load_calibration_example() -> ModuleType:
+    """Load the calibration example generator module by file path."""
+    examples = Path(__file__).parents[1] / "examples"
+    spec = importlib.util.spec_from_file_location(
+        "_example_client_calibration_yaml_config",
+        examples / "example_client_calibration_yaml_config.py",
+    )
+    assert spec is not None and spec.loader is not None
+    example = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = example
+    spec.loader.exec_module(example)
+    return example
+
+
+def _generate_calibration_example(**kwargs):
+    """Run the calibration example generator, loaded by file path."""
+    example = _load_calibration_example()
+    examples = Path(__file__).parents[1] / "examples"
+    return example.gen_example_yaml_string(
+        scene="maps/tokyo",
+        asset_config=str(examples / "example_client_assets.yml"),
+        s3=example.S3Args(
+            s3_endpoint="http://local-s3:9000",
+            s3_bucket="aerial-data",
+            s3_provider="s3compatible",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
+        ),
+        iceberg=example.IcebergArgs(
+            iceberg_catalog_type="rest",
+            iceberg_uri="http://nessie:19120/iceberg",
+        ),
+        calibration_output_folder="runs/calibration_example",
+        **kwargs,
+    )
+
+
+def test_calibration_example_defaults_to_rus_beams() -> None:
+    """Without a codebook the example calibrates the RU beams."""
+    yaml_string, code = _generate_calibration_example()
+    assert code == 0
+    targets = OmegaConf.create(yaml_string)["cal"]["targets"]
+    assert targets["RUsBeams"] and not targets["UEs"]
+
+
+def test_calibration_example_with_codebook_defaults_to_ues() -> None:
+    """The codebook provides the RU beams, so the default target is the UEs."""
+    yaml_string, code = _generate_calibration_example(codebook="cb.csv")
+    assert code == 0
+    cal = OmegaConf.create(yaml_string)["cal"]
+    assert cal["targets"]["UEs"] and not cal["targets"]["RUsBeams"]
+    assert cal["beams"]["codebook"]["path"] == "cb.csv"
+
+
+def test_calibration_example_refuses_rus_beams_with_a_codebook() -> None:
+    """rus_beams and a codebook together are refused before any config is built."""
+    message, code = _generate_calibration_example(
+        codebook="cb.csv", targets=("rus_beams",)
+    )
+    assert code == -1
+    assert "codebook" in message
+
+
+def test_calibration_example_names_the_missing_sample_campaign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the sample campaign on disk the example names the expected folder."""
+    example = _load_calibration_example()
+    monkeypatch.setattr(example, "SAMPLE_DATA_DIR", tmp_path)
+    scene = "test_data/calibration/sample_campaign_1/maps/hels"
+    campaign = tmp_path / "calibration" / "sample_campaign_1_reduced"
+    sample_map = tmp_path / "calibration" / "sample_campaign_1" / "maps" / "hels"
+
+    message = example.missing_sample_data(scene)
+    assert str(campaign) in message
+    assert "ships separately" in message
+
+    campaign.mkdir(parents=True)
+    assert str(sample_map) in example.missing_sample_data(scene)
+    sample_map.mkdir(parents=True)
+    assert example.missing_sample_data(scene) == ""
+    # A scene outside the sample data is not checked.
+    assert example.missing_sample_data("maps/tokyo") == ""
 
 
 def test_calibration_details_require_targets_first() -> None:
@@ -3530,10 +3784,10 @@ def test_parquet_export_entries_in_db_section() -> None:
     config.add_parquet_s3_config(
         _make_s3_config(
             bucket="parquet-export-test",
-            provider="minio",
+            provider="s3compatible",
             endpoint_url="http://localhost:9002",
-            access_key="minioadmin",
-            secret_key="minioadmin",
+            access_key="aodtadmin",
+            secret_key="aodtadmin",
         ),
         nodes=["node1", "node2"],
     )
@@ -3557,12 +3811,12 @@ def test_parquet_export_entries_in_db_section() -> None:
     assert "s3_configs" in parquet
     assert len(parquet["s3_configs"]) == 1
     s3 = parquet["s3_configs"][0]
-    assert s3["provider"] == "minio"
+    assert s3["provider"] == "s3compatible"
     assert s3["endpoint_url"] == "http://localhost:9002"
     assert s3["bucket"] == "parquet-export-test"
     assert s3["nodes"] == ["node1", "node2"]
-    assert s3["access_key"] == "minioadmin"
-    assert s3["secret_key"] == "minioadmin"
+    assert s3["access_key"] == "aodtadmin"
+    assert s3["secret_key"] == "aodtadmin"
     assert s3["region"] == "us-east-1"
     assert s3["use_ssl"] is False
 
@@ -3597,7 +3851,7 @@ def test_parquet_s3_config_rejects_empty_bucket() -> None:
         config.add_parquet_s3_config(
             _make_s3_config(
                 bucket="",
-                provider="minio",
+                provider="s3compatible",
                 endpoint_url="http://localhost:9000",
             ),
             nodes=["node1"],
@@ -3611,7 +3865,7 @@ def test_parquet_s3_config_defaults_nodes_to_node1() -> None:
     config.add_parquet_s3_config(
         _make_s3_config(
             bucket="parquet-export-test",
-            provider="minio",
+            provider="s3compatible",
             endpoint_url="http://localhost:9002",
         )
     )
@@ -3621,24 +3875,39 @@ def test_parquet_s3_config_defaults_nodes_to_node1() -> None:
     assert s3["nodes"] == ["node1"]
 
 
-def test_parquet_s3_config_rejects_minio_without_endpoint() -> None:
-    """add_parquet_s3_config should reject minio provider with empty endpoint_url."""
+def test_parquet_s3_config_rejects_s3compatible_without_endpoint() -> None:
+    """add_parquet_s3_config should reject s3compatible provider with empty endpoint_url."""
     config = _make_config(DEFAULT_SCENE, SimMode.EM)
     config.enable_parquet_export()
 
-    with pytest.raises(ValueError, match="endpoint_url is required.*minio"):
+    with pytest.raises(ValueError, match="endpoint_url is required.*s3compatible"):
         config.add_parquet_s3_config(
             _make_s3_config(
                 bucket="parquet-export-test",
-                provider="minio",
+                provider="s3compatible",
                 endpoint_url="",
             ),
             nodes=["node1"],
         )
 
 
-def test_parquet_s3_config_rejects_minio_endpoint_without_scheme() -> None:
-    """Reject MinIO endpoint_url that lacks http:// or https:// scheme."""
+def test_set_s3_config_rejects_deprecated_minio_provider() -> None:
+    config = _make_config(DEFAULT_SCENE, SimMode.EM)
+
+    with pytest.raises(ValueError, match="S3 provider 'minio' is deprecated; use 's3compatible'"):
+        config.set_s3_config(_make_s3_config(provider="minio"))
+
+
+def test_parquet_s3_config_rejects_deprecated_minio_provider() -> None:
+    config = _make_config(DEFAULT_SCENE, SimMode.EM)
+    config.enable_parquet_export()
+
+    with pytest.raises(ValueError, match="S3 provider 'minio' is deprecated; use 's3compatible'"):
+        config.add_parquet_s3_config(_make_s3_config(provider="minio"), nodes=["node1"])
+
+
+def test_parquet_s3_config_rejects_s3compatible_endpoint_without_scheme() -> None:
+    """Reject s3compatible endpoint_url that lacks http:// or https:// scheme."""
     config = _make_config(DEFAULT_SCENE, SimMode.EM)
     config.enable_parquet_export()
 
@@ -3646,7 +3915,7 @@ def test_parquet_s3_config_rejects_minio_endpoint_without_scheme() -> None:
         config.add_parquet_s3_config(
             _make_s3_config(
                 bucket="parquet-export-test",
-                provider="minio",
+                provider="s3compatible",
                 endpoint_url="localhost:9002",
             ),
             nodes=["node1"],
@@ -3660,7 +3929,7 @@ def test_parquet_s3_endpoint_rejects_clickhouse_port_collision() -> None:
     config.add_parquet_s3_config(
         _make_s3_config(
             bucket="parquet-export-test",
-            provider="minio",
+            provider="s3compatible",
             endpoint_url="http://clickhouse:9000",
         ),
         nodes=["node1"],
@@ -3682,7 +3951,7 @@ def test_parquet_export_no_iceberg_when_not_set() -> None:
     config.add_parquet_s3_config(
         _make_s3_config(
             bucket="parquet-export-test",
-            provider="minio",
+            provider="s3compatible",
             endpoint_url="http://localhost:9002",
         ),
         nodes=["node1"],
@@ -3745,10 +4014,10 @@ def test_quick_start(tmp_path: Path) -> None:
     # -- 3. Configure S3 storage (required) ------------------------
     s3 = S3Config(
         bucket="aerial-data",
-        provider="minio",                  # "minio" or "aws"
+        provider="s3compatible",             # "s3compatible" or "aws"
         endpoint_url="http://localhost:9002",
-        access_key="minioadmin",
-        secret_key="minioadmin",
+        access_key="aodtadmin",
+        secret_key="aodtadmin",
     )
     config.set_s3_config(s3)
 
@@ -3788,14 +4057,9 @@ def test_quick_start(tmp_path: Path) -> None:
     )
     config.set_default_panel_ue(ue_panel)
 
-    # DU
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
-    # RU (must reference an existing DU)
+    # RU
     ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600,
-                            radiated_power_dbm=43.0, du_id=du.id())
+                            radiated_power_dbm=43.0)
     ru.set_position(Position.georef(35.66356, 139.74686))
     ru.set_height(2.5)
     config.add_ru(ru)
@@ -3819,18 +4083,14 @@ def test_quick_start(tmp_path: Path) -> None:
 
 
 def _make_imported_config_with_two_rus(config: SimConfig) -> None:
-    """Populate `config` with default RU/UE panels, one DU and two RUs/UEs."""
+    """Populate `config` with default RU/UE panels and two RUs/UEs."""
     ru_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
     config.set_default_panel_ru(ru_panel)
     ue_panel = Panel.create_panel([AntennaElement.Isotropic], 3600)
     config.set_default_panel_ue(ue_panel)
 
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600)
-    du.set_position(Position.cartesian(0, 0, 100))
-    config.add_du(du)
-
     for ru_id in (1, 2):
-        ru = Nodes.create_ru(ru_id=ru_id, frequency_mhz=3600, du_id=1)
+        ru = Nodes.create_ru(ru_id=ru_id, frequency_mhz=3600)
         ru.set_position(Position.georef(35.66, 139.74))
         config.add_ru(ru)
 
@@ -3864,13 +4124,12 @@ def test_simconfig_default_panel_id_getters_round_trip(tmp_path: Path) -> None:
 
 
 def test_simconfig_get_prim_ids_returns_added_ids() -> None:
-    """get_(ru|ue|du|panel)_ids() reports every prim added to the config."""
+    """get_(ru|ue|panel)_ids() reports every prim added to the config."""
     config = _make_config()
     _make_imported_config_with_two_rus(config)
 
     assert sorted(config.get_ru_ids()) == [1, 2]
     assert sorted(config.get_ue_ids()) == [1, 2]
-    assert sorted(config.get_du_ids()) == [1]
     # Panel ids: 1 (UE default), 2 (RU default).
     assert sorted(config.get_panel_ids()) == [1, 2]
 
@@ -3879,7 +4138,6 @@ def test_simconfig_get_prim_ids_empty_for_fresh_config() -> None:
     config = _make_config()
     assert config.get_ru_ids() == []
     assert config.get_ue_ids() == []
-    assert config.get_du_ids() == []
     assert config.get_panel_ids() == []
 
 
@@ -3994,6 +4252,125 @@ def test_panel_setters_rejected_on_file_based() -> None:
         panel.set_panel_size(2, 2, True)
     with pytest.raises(RuntimeError, match="file-based"):
         panel.set_roll_angles(0.0, 90.0)
+
+
+def _scenario_attrs(config: SimConfig) -> dict:
+    """Return the typed Scenario update attributes from a generated config."""
+    updates = config.to_dict()["sim"]["Scenario"]["update"]
+    return updates[0]["attributes"]
+
+
+def test_set_ray_tracing_model_validates_new_fields() -> None:
+    """Transmissions and sphere-radius range checks reject out-of-range values."""
+    config = _make_config()
+    config.set_ray_tracing_model(max_num_transmissions=0, rx_sphere_radius_m=0.1)
+    config.set_ray_tracing_model(max_num_transmissions=10, rx_sphere_radius_m=2.0)
+    with pytest.raises(ValueError, match="max_num_transmissions must be in"):
+        config.set_ray_tracing_model(max_num_transmissions=-1)
+    with pytest.raises(ValueError, match="max_num_transmissions must be in"):
+        config.set_ray_tracing_model(max_num_transmissions=11)
+    with pytest.raises(ValueError, match="rx_sphere_radius_m must be in"):
+        config.set_ray_tracing_model(rx_sphere_radius_m=0.09)
+    with pytest.raises(ValueError, match="rx_sphere_radius_m must be in"):
+        config.set_ray_tracing_model(rx_sphere_radius_m=2.1)
+
+
+def test_set_em_solver_footprint_validates_fields() -> None:
+    """Footprint setter accepts in-range values and rejects invalid ones."""
+    config = _make_config()
+    config.set_em_solver_footprint(TruncationScope.POOLED, 1024)
+    with pytest.raises(ValueError, match="vram_budget_bytes must be non-negative"):
+        config.set_em_solver_footprint(vram_budget_bytes=-1)
+
+
+def test_new_rt_fields_round_trip_and_always_emit(tmp_path: Path) -> None:
+    """New RT fields emit unconditionally and survive YAML import."""
+    original = _make_config()
+    original.set_ray_tracing_model(
+        DiffusionModel.DIRECTIONAL,
+        7,
+        600,
+        700,
+        True,
+        8,
+        1.5,
+    )
+    original.set_em_solver_footprint(TruncationScope.POOLED, 4096)
+    original.set_ray_tracing_diagnostics(False)
+
+    attrs = _scenario_attrs(original)
+    assert attrs["sim_em_max_num_transmissions"] == 8
+    assert attrs["sim_em_sphere_radius"] == 1.5
+    assert attrs["sim_em_truncation_scope"] == 0
+    assert attrs["sim_em_write_truncation_receipts"] is False
+    assert attrs["sim_em_vram_budget_bytes"] == 4096
+    assert "sim_em_write_cir_angles" not in attrs
+
+    defaulted = _make_config()
+    default_attrs = _scenario_attrs(defaulted)
+    assert default_attrs["sim_em_max_num_transmissions"] == 10
+    assert default_attrs["sim_em_sphere_radius"] == 2.0
+    assert default_attrs["sim_em_truncation_scope"] == 1
+    assert default_attrs["sim_em_write_truncation_receipts"] is True
+    assert default_attrs["sim_em_vram_budget_bytes"] == 0
+
+    path = _write_import_yaml(tmp_path, original.to_dict(), "rtconfig.yml")
+    imported = SimConfig.from_yaml_file(str(path))
+    imported_attrs = _scenario_attrs(imported)
+    assert imported_attrs["sim_em_max_num_transmissions"] == 8
+    assert imported_attrs["sim_em_sphere_radius"] == 1.5
+    assert imported_attrs["sim_em_truncation_scope"] == 0
+    assert imported_attrs["sim_em_write_truncation_receipts"] is False
+    assert imported_attrs["sim_em_vram_budget_bytes"] == 4096
+
+
+def test_fast_mode_defaults_on_and_slow_round_trips(tmp_path: Path) -> None:
+    """The generated Scenario carries fast mode on unless the caller asks for slow."""
+    defaulted = _make_config()
+    assert _scenario_attrs(defaulted)["sim_em_fast_mode"] is True
+
+    untouched = _make_config()
+    untouched.set_ray_tracing_model()
+    assert _scenario_attrs(untouched)["sim_em_fast_mode"] is True
+
+    slow = _make_config()
+    slow.set_ray_tracing_model(fast_mode=False)
+    assert _scenario_attrs(slow)["sim_em_fast_mode"] is False
+
+    path = _write_import_yaml(tmp_path, slow.to_dict(), "slow.yml")
+    imported = SimConfig.from_yaml_file(str(path))
+    assert _scenario_attrs(imported)["sim_em_fast_mode"] is False
+
+
+def test_yaml_import_rejects_out_of_range_rt_fields(tmp_path: Path) -> None:
+    """Imported YAML uses the same RT validators as the public setters."""
+    data = _minimal_import_tree()
+    attrs = data["sim"]["Scenario"]["update"][0]["attributes"]
+    attrs["sim_em_max_num_transmissions"] = 11
+    path = _write_import_yaml(tmp_path, data, "bad_transmissions.yml")
+    with pytest.raises(RuntimeError, match="max_num_transmissions must be in"):
+        SimConfig.from_yaml_file(str(path))
+
+    data = _minimal_import_tree()
+    attrs = data["sim"]["Scenario"]["update"][0]["attributes"]
+    attrs["sim_em_sphere_radius"] = 0.05
+    path = _write_import_yaml(tmp_path, data, "bad_radius.yml")
+    with pytest.raises(RuntimeError, match="rx_sphere_radius_m must be in"):
+        SimConfig.from_yaml_file(str(path))
+
+    data = _minimal_import_tree()
+    attrs = data["sim"]["Scenario"]["update"][0]["attributes"]
+    attrs["sim_em_truncation_scope"] = 2
+    path = _write_import_yaml(tmp_path, data, "bad_scope.yml")
+    with pytest.raises(RuntimeError, match="truncation_scope has an invalid"):
+        SimConfig.from_yaml_file(str(path))
+
+    data = _minimal_import_tree()
+    attrs = data["sim"]["Scenario"]["update"][0]["attributes"]
+    attrs["sim_em_vram_budget_bytes"] = -1
+    path = _write_import_yaml(tmp_path, data, "bad_vram.yml")
+    with pytest.raises(RuntimeError, match="vram_budget_bytes must be non-negative"):
+        SimConfig.from_yaml_file(str(path))
 
 
 if __name__ == "__main__":

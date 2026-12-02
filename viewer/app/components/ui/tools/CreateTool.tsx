@@ -5,12 +5,7 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import type { CreatableEntityType } from "../../../store/slices/objectSlice";
-import {
-  RadioUnitIcon,
-  DistributedUnitIcon,
-  UserEquipmentIcon,
-  PanelIcon,
-} from "@/constants/icons";
+import { RadioUnitIcon, UserEquipmentIcon, PanelIcon } from "@/constants/icons";
 import { panelManager } from "../../../managers/panelManager";
 import { useViewerStore } from "../../../store/viewerStore";
 
@@ -30,12 +25,6 @@ const ENTITY_TYPES: EntityTypeConfig[] = [
     label: "Radio Unit",
     icon: <RadioUnitIcon />,
     description: "Place a radio unit on rooftops or towers",
-  },
-  {
-    type: "distributedUnit",
-    label: "Distributed Unit",
-    icon: <DistributedUnitIcon />,
-    description: "Place a distributed unit in the scene",
   },
   {
     type: "userEquipment",
@@ -262,9 +251,7 @@ export const CreateTool: React.FC<CreateToolProps> = ({
               Click to place{" "}
               {creatingEntityType === "radioUnit"
                 ? "Radio Unit"
-                : creatingEntityType === "distributedUnit"
-                  ? "Distributed Unit"
-                  : "User Equipment"}
+                : "User Equipment"}
             </div>
           )}
         </div>

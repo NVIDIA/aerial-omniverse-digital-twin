@@ -184,7 +184,7 @@ export class ScattererManager {
   ): Promise<Map<number, Scatterer>> {
     const result = new Map<number, Scatterer>();
 
-    // Normalize data structure for MinIO/Parquet sources
+    // Normalize data structure for S3/Parquet sources
     const normalizedData = this.normalizeParquetData(scatterers);
 
     for (const scatterer of normalizedData) {

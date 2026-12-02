@@ -47,7 +47,7 @@ import {
   buildGisTilesetConfigs,
   mergeSavedTilesetPreferences,
 } from "@/utils/gisTilesets";
-import { probeTilesetAvailability } from "@/utils/minioProxyResource";
+import { probeTilesetAvailability } from "@/utils/s3ProxyResource";
 import { DEFAULT_BASE_LAYER_ID } from "@/constants/baseLayers";
 import * as Cesium from "cesium";
 
@@ -64,7 +64,7 @@ export function __resetTilesetsRestoredForTesting(): void {
 }
 
 /**
- * Rebuild 3D Tiles layer list from minio_settings.s3Endpoint + s3BucketName + gis_scene_url,
+ * Rebuild 3D Tiles layer list from s3_settings.s3Endpoint + s3BucketName + gis_scene_url,
  * then merge saved per-layer enabled/priority from localStorage.
  */
 export function refreshGisTilesetsFromStorage(): void {
@@ -164,6 +164,7 @@ export const useViewerStore = create<ViewerState>((set, get, store) => ({
       set({
         rayPathsVisible: saved.rayPathsVisible ?? true,
         tilesetsVisible: saved.tilesetsVisible ?? true,
+        sceneImageryVisible: saved.sceneImageryVisible ?? true,
       });
     }
 
@@ -197,7 +198,8 @@ export const useViewerStore = create<ViewerState>((set, get, store) => ({
       set({ baseLayerId: DEFAULT_BASE_LAYER_ID });
     }
 
-    // Load scenario ray visualization (raysSparsity, maxVisibleRayPaths, maxDynamicRangeDB)
+    // Load scenario ray visualization (sparsity, visible paths, dynamic
+    // range, playback ray share)
     const savedRayVis = loadScenarioRayVisualization();
     if (savedRayVis && Object.keys(savedRayVis).length > 0) {
       set((state) => ({
@@ -215,23 +217,28 @@ if (typeof window !== "undefined") {
       useViewerStore.getState().scenarioParams.maxVisibleRayPaths,
     maxDynamicRangeDB:
       useViewerStore.getState().scenarioParams.maxDynamicRangeDB,
+    rayDisplayPercent:
+      useViewerStore.getState().scenarioParams.rayDisplayPercent,
   };
   useViewerStore.subscribe(() => {
     const p = useViewerStore.getState().scenarioParams;
     if (
       p.raysSparsity !== prevRayVis.raysSparsity ||
       p.maxVisibleRayPaths !== prevRayVis.maxVisibleRayPaths ||
-      p.maxDynamicRangeDB !== prevRayVis.maxDynamicRangeDB
+      p.maxDynamicRangeDB !== prevRayVis.maxDynamicRangeDB ||
+      p.rayDisplayPercent !== prevRayVis.rayDisplayPercent
     ) {
       saveScenarioRayVisualization({
         raysSparsity: p.raysSparsity,
         maxVisibleRayPaths: p.maxVisibleRayPaths,
         maxDynamicRangeDB: p.maxDynamicRangeDB,
+        rayDisplayPercent: p.rayDisplayPercent,
       });
       prevRayVis = {
         raysSparsity: p.raysSparsity,
         maxVisibleRayPaths: p.maxVisibleRayPaths,
         maxDynamicRangeDB: p.maxDynamicRangeDB,
+        rayDisplayPercent: p.rayDisplayPercent,
       };
     }
   });

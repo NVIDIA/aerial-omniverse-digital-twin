@@ -8,16 +8,14 @@ import * as Cesium from "cesium";
 import { useViewerStore } from "../../store/viewerStore";
 import type { CreatableEntityType } from "../../store/slices/objectSlice";
 import { radioUnitManager } from "../../managers/radioUnitManager";
-import { distributedUnitManager } from "../../managers/distributedUnitManager";
 import { userEquipmentManager } from "../../managers/userEquipmentManager";
 import { panelManager } from "../../managers/panelManager";
 import {
   DEFAULT_RADIO_UNIT_PROPERTIES,
-  DEFAULT_DISTRIBUTED_UNIT_PROPERTIES,
   DEFAULT_USER_EQUIPMENT_PROPERTIES,
 } from "../../constants/entityDefaults";
-import { getTimeIndicesForNewUE } from "../../utils/uePlacementTimeIndices";
-import { pickPanelTypeForNewRu } from "../../utils/ruDuAutoAssign";
+import { buildRadioUnitForPlacement } from "../../utils/radioUnitPlacement";
+import { radioUnitNodeTransformations } from "./radioUnitModel";
 
 interface GhostPreviewLayerProps {
   viewer: Cesium.Viewer;
@@ -40,11 +38,6 @@ const GHOST_CONFIG: Partial<
     modelUri: "glb/radio_unit.glb",
     color: Cesium.Color.CYAN.withAlpha(0.6),
     scale: 1.0,
-  },
-  distributedUnit: {
-    type: "ellipsoid",
-    radii: new Cesium.Cartesian3(1.5, 1.5, 1.5),
-    color: Cesium.Color.CYAN.withAlpha(0.6),
   },
   userEquipment: {
     type: "ellipsoid",
@@ -135,6 +128,15 @@ export const GhostPreviewLayer: React.FC<GhostPreviewLayerProps> = ({
             cart.height + USER_EQUIPMENT_HEIGHT,
           );
         }
+        if (entityType === "radioUnit") {
+          // The RU model's origin is its antenna, h above the mount point.
+          const cart = Cesium.Cartographic.fromCartesian(pos);
+          return Cesium.Cartesian3.fromRadians(
+            cart.longitude,
+            cart.latitude,
+            cart.height + DEFAULT_RADIO_UNIT_PROPERTIES.height,
+          );
+        }
         return ghostPositionRef.current ?? Cesium.Cartesian3.ZERO;
       }, false) as unknown as Cesium.PositionProperty;
 
@@ -152,6 +154,12 @@ export const GhostPreviewLayer: React.FC<GhostPreviewLayerProps> = ({
           color: config.color,
           colorBlendMode: Cesium.ColorBlendMode.MIX,
           colorBlendAmount: 0.8,
+          nodeTransformations:
+            entityType === "radioUnit"
+              ? radioUnitNodeTransformations(
+                  DEFAULT_RADIO_UNIT_PROPERTIES.height,
+                )
+              : undefined,
         });
 
         const entity = viewer.entities.add({
@@ -348,62 +356,25 @@ export const GhostPreviewLayer: React.FC<GhostPreviewLayerProps> = ({
       spawnZonePointIdsRef.current.push(pointId);
       viewer.scene.requestRender();
     } else if (entityType === "radioUnit") {
-      // Generate unique IDs incrementally
       const radioUnits = radioUnitManager.getAll();
       const panels = panelManager.getAll();
-      const existingIds = Array.from(radioUnits.keys());
-      const newId = existingIds.length > 0 ? Math.max(...existingIds) + 1 : 0;
-      const nextCellId =
-        Math.max(...Array.from(radioUnits.values()).map((ru) => ru.cellId), 0) +
-        1;
-      const panelType = pickPanelTypeForNewRu(
-        DEFAULT_RADIO_UNIT_PROPERTIES.panelType,
+
+      const newRadioUnit = buildRadioUnitForPlacement(
+        {
+          cartographic: cartographic,
+          terrainHeight: 0,
+        },
+        radioUnits,
         panels,
-        radioUnits.values(),
       );
-
-      // Create the radio unit with default properties
-      radioUnitManager.add({
-        ...DEFAULT_RADIO_UNIT_PROPERTIES,
-        panelType: panelType || DEFAULT_RADIO_UNIT_PROPERTIES.panelType,
-        id: newId,
-        cellId: nextCellId,
-        position: {
-          cartographic: cartographic,
-          terrainHeight: 0,
-        },
-      });
+      radioUnitManager.add(newRadioUnit);
 
       // Cancel creation mode
       cancelCreatingEntity();
 
       // Select the new entity and open properties panel
       setTimeout(() => {
-        setSelectedObject(`ru-${newId}`);
-        setActiveRightTab("Entities");
-      }, 100);
-    } else if (entityType === "distributedUnit") {
-      // Generate unique ID incrementally
-      const distributedUnits = distributedUnitManager.getAll();
-      const existingIds = Array.from(distributedUnits.keys());
-      const newId = existingIds.length > 0 ? Math.max(...existingIds) + 1 : 0;
-
-      // Create the distributed unit with default properties
-      distributedUnitManager.add({
-        ...DEFAULT_DISTRIBUTED_UNIT_PROPERTIES,
-        id: newId,
-        position: {
-          cartographic: cartographic,
-          terrainHeight: 0,
-        },
-      });
-
-      // Cancel creation mode
-      cancelCreatingEntity();
-
-      // Select the new entity and open properties panel
-      setTimeout(() => {
-        setSelectedObject(`du-${newId}`);
+        setSelectedObject(`ru-${newRadioUnit.id}`);
         setActiveRightTab("Entities");
       }, 100);
     } else if (entityType === "userEquipment") {
@@ -416,21 +387,8 @@ export const GhostPreviewLayer: React.FC<GhostPreviewLayerProps> = ({
         Array.from(panels.keys()).sort((a, b) => a - b)[0] ??
         DEFAULT_USER_EQUIPMENT_PROPERTIES.panel[0];
 
-      // UE is rendered as an ellipsoid with vertical radius 3.0; offset so bottom sits on cursor altitude
-      const UE_ELLIPSOID_VERTICAL_RADIUS = 3.0;
-
-      const positionAtCursor = {
-        cartographic,
-        terrainHeight: UE_ELLIPSOID_VERTICAL_RADIUS,
-      };
-
-      const timeIndices = getTimeIndicesForNewUE();
-      const positions = timeIndices.map((timeIdx) => ({
-        timeIdx,
-        position: { ...positionAtCursor },
-      }));
-
-      // Create the user equipment with the clicked point as the first waypoint
+      // Create the user equipment with the clicked point as the first
+      // waypoint. It has no simulated route until a simulation is loaded.
       userEquipmentManager.add({
         ...DEFAULT_USER_EQUIPMENT_PROPERTIES,
         panel: [panelId],

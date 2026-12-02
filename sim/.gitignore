@@ -1,0 +1,97 @@
+# editor files
+*.swp
+/.vscode/
+*/.vs/
+
+# generated files
+_*/
+__pycache__
+/build/
+/build_*/
+/packages/
+*.vtk
+*.json
+*.dat
+VERSION
+version.rc
+Version.h
+TVnr_*.h5
+/dt_server/service_pb2.py
+/dt_server/service_pb2_grpc.py
+
+# Greptile configuration files
+!.greptile/
+!.greptile/**
+
+# byte-compiled python files
+*.py[cod]
+
+# packman package files
+*@*.7z
+*@*.zip
+
+# user files
+*.user
+user.repo.toml
+.env
+
+# binaries
+*.ico
+*.bmp
+*.png
+*.gif
+*.jpg
+*.jpeg
+*.tga
+*.psd
+*.raw
+*.exr
+*.hdr
+*.dds
+*.ktx
+*.spv
+*.dxbc
+*.dxil
+*.gltf
+*.glb
+*.fbx
+*.usd
+*.usda
+*.usdz
+*.obj
+*.mat
+/.lastformat
+*.path 
+
+# allow files in resources
+!/resources/
+!/resources/*
+!/resources/**/*
+
+# allow seed data checked into git (uploaded to local S3 aerial-data/test_data/ by s3-init)
+!/tests/s3_test_data/
+!/tests/s3_test_data/**
+
+# allow the E2E table-law waiver registry: the *.json rule above targets
+# generated files, but this one is source, read by
+# tests/headless_e2e/check_tables.py. Without this it is dropped by
+# publish_code.sh's `git add .` in the fresh staging tree (tracked here,
+# untracked there) and sim:mr-tests fails on the classes it waives.
+!/tests/headless_e2e/known_failures.json
+
+# python logging file
+pyLogging.log
+
+# packman packaging file
+PACKAGE-DEPS.yaml
+
+# allow these files 
+!tests/BE/TV/**
+!mcsTable2.dat
+!colorbar.json
+!tests/Controller/*
+
+# Ignore chapi.so
+examples/*.so
+
+external/aerial_emsolver_api/

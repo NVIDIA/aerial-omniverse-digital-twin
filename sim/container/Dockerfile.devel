@@ -1,0 +1,209 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Generated from aodt_sim_devel_recipe.py.
+# Regenerate: ./container/regen-dockerfile.sh (from the sim/ directory)
+# Build context is sim/ — see container/build.sh.
+
+FROM nvcr.io/nvidia/cuda:12.9.1-devel-ubuntu24.04
+
+USER root
+
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
+RUN echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
+    apt-get update -y && \
+    apt-get upgrade -y && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update -y && \
+    apt-get install -y --only-upgrade openssl libssl3 && \
+    rm -rf /var/lib/apt/lists/*
+
+# -- ClickHouse 24.10.3.21
+
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        apt-transport-https \
+        ca-certificates \
+        curl \
+        gnupg && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key | gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg && \
+    echo 'deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main' > /etc/apt/sources.list.d/clickhouse.list && \
+    apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clickhouse-common-static=24.10.3.21 clickhouse-client=24.10.3.21 clickhouse-server=24.10.3.21 && \
+    rm -rf /var/lib/apt/lists/*
+
+# -- AODT system packages
+
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ccache \
+        clang-format \
+        clang-tidy \
+        cmake \
+        git \
+        git-lfs \
+        libhdf5-dev \
+        libproj-dev \
+        libprotobuf-dev \
+        librange-v3-dev \
+        libre2-dev \
+        libspatialindex-dev \
+        libxerces-c-dev \
+        libzstd-dev \
+        lynx \
+        ninja-build \
+        nlohmann-json3-dev \
+        osmium-tool \
+        proj-bin \
+        proj-data \
+        protobuf-compiler \
+        protobuf-compiler-grpc \
+        python-is-python3 \
+        python3-dev \
+        python3-pip \
+        python3-venv \
+        swig \
+        wget && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --ignore-installed pip
+
+# -- Nsight Systems CLI (nsys)
+
+RUN case "$(uname -m)" in x86_64) wget -q https://developer.nvidia.com/downloads/assets/tools/secure/nsight-systems/2025_3/NsightSystems-linux-cli-public-2025.3.1.90-3582212.deb && apt-get update -y && apt-get install -y ./NsightSystems-linux-cli-public-2025.3.1.90-3582212.deb && rm NsightSystems-linux-cli-public-2025.3.1.90-3582212.deb && rm -rf /var/lib/apt/lists/* && cp /usr/local/cuda/lib64/libcupti.so /opt/nvidia/nsight-systems-cli/2025.3.1/target-linux-x64/libcupti.so.12.9 && python3 /opt/nvidia/nsight-systems-cli/2025.3.1/target-linux-x64/python/packages/nsys_recipe/install.py --current ;; aarch64) apt-get update -y && apt-get install -y --no-install-recommends nsight-systems-2025.3.2 && rm -rf /var/lib/apt/lists/* && cp /usr/local/cuda/lib64/libcupti.so /opt/nvidia/nsight-systems/2025.3.2/target-linux-sbsa-armv8/libcupti.so.12.9 && python3 /opt/nvidia/nsight-systems/2025.3.2/target-linux-sbsa-armv8/python/packages/nsys_recipe/install.py --current ;; *) echo "Unsupported architecture for Nsight Systems: $(uname -m)" >&2; exit 1 ;; esac
+
+# -- UCX with CUDA transport
+
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        autoconf \
+        automake \
+        libibverbs-dev \
+        libnuma-dev \
+        librdmacm-dev \
+        libtool && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL -o /tmp/ucx-1.20.0.tar.gz https://github.com/openucx/ucx/releases/download/v1.20.0/ucx-1.20.0.tar.gz && \
+    tar xzf /tmp/ucx-1.20.0.tar.gz -C /tmp && \
+    cd /tmp/ucx-1.20.0 && ./configure --prefix=/usr --with-cuda=/usr/local/cuda --with-verbs --with-rdmacm --enable-mt --with-doca-gpunetio=no --without-gdrcopy && \
+    cd /tmp/ucx-1.20.0 && make -j$(nproc) && \
+    cd /tmp/ucx-1.20.0 && make install && \
+    rm -rf /tmp/ucx-1.20.0 /tmp/ucx-1.20.0.tar.gz && \
+    ldconfig
+
+# -- C++ header-only libs (Catch2 v3, tl::expected)
+
+RUN git clone --depth 1 --branch v3.16.0 https://github.com/catchorg/Catch2.git /tmp/catch2 && \
+    cmake -B /tmp/catch2/build /tmp/catch2 -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build /tmp/catch2/build -j$(nproc) && \
+    cmake --install /tmp/catch2/build && \
+    rm -rf /tmp/catch2
+
+RUN git clone --depth 1 --branch v1.1.0 https://github.com/TartanLlama/expected.git /tmp/expected && \
+    cmake -B /tmp/expected/build /tmp/expected -DEXPECTED_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release && \
+    cmake --install /tmp/expected/build && \
+    rm -rf /tmp/expected
+
+# pip
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3-pip \
+        python3-setuptools \
+        python3-wheel && \
+    rm -rf /var/lib/apt/lists/*
+RUN pip3 --no-cache-dir install pybind11==2.13.6 --break-system-packages
+
+# -- OpenUSD 24.11
+
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libtbb-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch v24.11 https://github.com/PixarAnimationStudios/OpenUSD.git /tmp/openusd && \
+    case "$(uname -m)" in x86_64) USD_PYTHON_FLAG="--no-python" ;; aarch64) USD_PYTHON_FLAG="" ;; *) echo "Unsupported architecture for OpenUSD: $(uname -m)" >&2; exit 1 ;; esac && python3 /tmp/openusd/build_scripts/build_usd.py ${USD_PYTHON_FLAG} --no-docs --no-tests --no-imaging --no-materialx --build-args "-j$(nproc)" /opt/usd && \
+    rm -rf /tmp/openusd
+
+ENV LD_LIBRARY_PATH=/opt/usd/lib:${LD_LIBRARY_PATH} \
+    USD_INCLUDE_DIR=/opt/usd/include \
+    USD_LIB_DIR=/opt/usd/lib
+
+# -- SUMO v1_24_0
+
+RUN cd /usr/share && \
+    git clone --branch v1_24_0 --recursive https://github.com/eclipse/sumo.git && \
+    cd sumo && \
+    git checkout b72eb3fabc806681f8c9048999a33dd8d64092b1 && \
+    git submodule update --recursive && \
+    cmake -B build -D CHECK_OPTIONAL_LIBS=OFF . && \
+    cmake --build build -j$(nproc) && \
+    cmake --install build
+
+ENV PYTHONPATH=/opt/usd/lib/python:/usr/share/sumo/tools \
+    SUMO_HOME=/usr/share/sumo
+
+# -- Python packages (runtime deps)
+
+# pip
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3-pip \
+        python3-setuptools \
+        python3-wheel && \
+    rm -rf /var/lib/apt/lists/*
+RUN pip3 --no-cache-dir install clickhouse-driver==0.2.9 cuda-python==12.9.0 cupy-cuda12x==13.4.1 pyarrow==23.0.1 orjson==3.11.6 tzlocal==5.3.1 matplotlib==3.10.3 scipy==1.15.3 tensorboard==2.19.0 torch-tb-profiler==0.4.3 torchinfo==1.8.0 'trimesh[easy]==4.7.0' pyproj==3.7.1 warp-lang==1.12.0 tqdm==4.67.1 gpxpy==1.6.2 nvidia-ml-py==13.595.45 omegaconf==2.3.0 grpcio-tools==1.80.0 protobuf==6.33.5 pydantic==2.12.5 'pyiceberg[rest,s3fs,sql-sqlite]==0.11.0' boto3==1.42.49 temporalio==1.23 --break-system-packages
+
+RUN case "$(uname -m)" in x86_64) pip3 install --break-system-packages usd-core==25.8 ;; aarch64) echo "/opt/usd/lib/python" > /usr/local/lib/python3.12/dist-packages/aodt-openusd.pth ;; *) echo "Unsupported architecture for USD Python bindings: $(uname -m)" >&2; exit 1 ;; esac && \
+    env -u PYTHONPATH python3 -c "from pxr import Usd"
+
+RUN pip3 install --break-system-packages torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129 && \
+    python3 -c "from pathlib import Path; import torch; print(Path(torch.__file__).parent / 'lib')" > /etc/ld.so.conf.d/torch.conf && \
+    ldconfig
+
+# -- Python packages (dev tools)
+
+# pip
+RUN apt-get update -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3-pip \
+        python3-setuptools \
+        python3-wheel && \
+    rm -rf /var/lib/apt/lists/*
+RUN pip3 --no-cache-dir install fire==0.7.0 mypy==1.20.2 black==25.1.0 pytest-asyncio==1.0.0 pytest-benchmark==5.1.0 coverage==7.8.1 pylint==3.3.7 poetry==2.3.4 flake8==7.2.0 flake8-docstrings==1.7.0 pep8-naming==0.15.1 pycodestyle==2.13.0 autopep8==2.3.2 nbsphinx==0.9.7 sphinx-copybutton==0.5.2 sphinx-rtd-theme==3.1.0 myst-parser==4.0.1 nvtx==0.2.11 types-PyYAML==6.0.12.20260408 --break-system-packages
+
+RUN ln -s /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+
+ENV LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH}
+
+ENV AODT_ASSET_CACHE_DIR=/tmp/aodt_cache/assets \
+    AODT_MAP_CACHE_DIR=/tmp/aodt_cache/maps \
+    AODT_SIM_CACHE_DIR=/tmp/aodt_cache/sims
+
+# -- aerial user + fixuid
+
+RUN usermod -l aerial ubuntu && \
+    groupmod -n aerial ubuntu && \
+    usermod -d /home/aerial -m aerial && \
+    case "$(uname -m)" in x86_64) GO_ARCH=amd64 ;; aarch64) GO_ARCH=arm64 ;; *) echo "Unsupported architecture for Go: $(uname -m)" >&2; exit 1 ;; esac && curl -fsSL https://go.dev/dl/go1.27.1.linux-${GO_ARCH}.tar.gz -o /tmp/go.tar.gz && \
+    case "$(uname -m)" in x86_64) echo "63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445  /tmp/go.tar.gz" | sha256sum -c - ;; aarch64) echo "3450b45a3f9ee8568792736a5c5e70a1f2e9b36c35a8f74958c03e51d7d92bec  /tmp/go.tar.gz" | sha256sum -c - ;; *) echo "No SHA256 hash for $(uname -m), aborting" >&2; exit 1 ;; esac && \
+    tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz && \
+    GOPATH=/tmp/go-build GOCACHE=/tmp/go-build/cache GOFLAGS=-trimpath /usr/local/go/bin/go install github.com/boxboat/fixuid@v0.6.0 && \
+    cp /tmp/go-build/bin/fixuid /usr/local/bin/fixuid && \
+    rm -rf /tmp/go-build /usr/local/go && \
+    chown root:root /usr/local/bin/fixuid && \
+    chmod 4755 /usr/local/bin/fixuid && \
+    mkdir -p /etc/fixuid && \
+    printf "user: aerial\ngroup: aerial\n" > /etc/fixuid/config.yml && \
+    mkdir -p /opt/nvidia/aodt_sim && chown aerial:aerial /opt/nvidia/aodt_sim
+
+ENTRYPOINT ["fixuid", "-q", "/opt/nvidia/nvidia_entrypoint.sh"]
+
+WORKDIR /opt/nvidia/aodt_sim
+
+USER aerial
+
+

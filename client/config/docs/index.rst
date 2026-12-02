@@ -5,12 +5,12 @@ The **AODT Config Builder** provides a high-level, domain-oriented Python API
 for creating AODT (Aerial Omniverse Digital Twin) simulation YAML configurations.
 
 Instead of manually writing YAML attributes, you work with domain objects
-(``SimConfig``, ``Panel``, ``DU``, ``RU``, ``UE``) that handle validation and
+(``SimConfig``, ``Panel``, ``RU``, ``UE``) that handle validation and
 relationship management automatically.
 
 Key features:
 
-- Domain-oriented API (work with Panels, DUs, RUs, UEs)
+- Domain-oriented API (work with Panels, RUs, UEs)
 - Automatic validation and error checking
 - Type-safe enums for simulation modes and antenna types
 - Decoupled from YAML library (uses neutral AttributeValue layer)
