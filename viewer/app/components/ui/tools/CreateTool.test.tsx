@@ -96,7 +96,6 @@ describe("CreateTool", () => {
 
     expect(screen.getByText("Create New Entity")).toBeInTheDocument();
     expect(screen.getByText("Radio Unit")).toBeInTheDocument();
-    expect(screen.getByText("Distributed Unit")).toBeInTheDocument();
     expect(screen.getByText("User Equipment")).toBeInTheDocument();
     expect(screen.getByText("Panel")).toBeInTheDocument();
     expect(screen.getByText("Spawn Zone")).toBeInTheDocument();
@@ -118,24 +117,6 @@ describe("CreateTool", () => {
     await user.click(screen.getByText("Radio Unit"));
 
     expect(onStartCreating).toHaveBeenCalledWith("radioUnit");
-  });
-
-  it("should call onStartCreating when selecting Distributed Unit", async () => {
-    const user = userEvent.setup();
-    render(
-      <CreateTool
-        creatingEntityType={null}
-        onStartCreating={onStartCreating}
-        onCancelCreating={onCancelCreating}
-      />,
-    );
-
-    await user.click(
-      screen.getByRole("button", { name: /create new entity/i }),
-    );
-    await user.click(screen.getByText("Distributed Unit"));
-
-    expect(onStartCreating).toHaveBeenCalledWith("distributedUnit");
   });
 
   it("should call onStartCreating when selecting User Equipment", async () => {
@@ -235,20 +216,6 @@ describe("CreateTool", () => {
 
     expect(screen.getByText(/click to place/i)).toHaveTextContent(
       "Click to place Radio Unit",
-    );
-  });
-
-  it("should show placement hint when creating distributedUnit", () => {
-    render(
-      <CreateTool
-        creatingEntityType="distributedUnit"
-        onStartCreating={onStartCreating}
-        onCancelCreating={onCancelCreating}
-      />,
-    );
-
-    expect(screen.getByText(/click to place/i)).toHaveTextContent(
-      "Click to place Distributed Unit",
     );
   });
 

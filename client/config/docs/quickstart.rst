@@ -25,7 +25,7 @@ Inside the container, build the client and the ``_config`` module:
    cmake -B build -DCMAKE_BUILD_TYPE=Release .
    cmake --build build -j$(nproc)
 
-Set ``PYTHONPATH`` so Python can find both the ``dt_client`` and
+Set ``PYTHONPATH`` so Python can find both the ``aodt_client`` and
 ``_config`` modules. ``$BUILD_DIR`` below refers to the cmake output
 directory (``build/`` if you followed the commands above):
 
@@ -69,10 +69,10 @@ and Parquet export.  It mirrors
    # -- 3. Configure S3 storage (required) ------------------------
    s3 = S3Config(
        bucket="aerial-data",
-       provider="minio",                  # "minio" or "aws"
-       endpoint_url="http://localhost:9002",
-       access_key="minioadmin",
-       secret_key="minioadmin",
+       provider="s3compatible",           # "s3compatible" or "aws"
+       endpoint_url="http://localhost:9000",
+       access_key="aodtadmin",
+       secret_key="aodtadmin",
    )
    config.set_s3_config(s3)
 
@@ -112,14 +112,9 @@ and Parquet export.  It mirrors
    )
    config.set_default_panel_ue(ue_panel)
 
-   # DU
-   du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-   du.set_position(Position.cartesian(0, 0, 100))
-   config.add_du(du)
-
-   # RU (must reference an existing DU)
+   # RU
    ru = Nodes.create_ru(ru_id=1, frequency_mhz=3600,
-                         radiated_power_dbm=43.0, du_id=du.id())
+                         radiated_power_dbm=43.0, fft_size=4096, scs_khz=30.0)
    ru.set_position(Position.georef(35.66356, 139.74686))
    ru.set_height(2.5)
    config.add_ru(ru)
@@ -149,14 +144,33 @@ waypoint of the same UE must be 3D; mixing 2D and 3D in one UE raises.
     ue.add_waypoint(Position.georef(35.67, 139.75, alt=25.0))
     config.add_ue(ue)
 
+Materials on a Map
+------------------
+
+On a map whose meshes carry ``primvars:GlobalSurfaceHash``, every triangle
+uses the first material of the ``default`` materials file (``concrete`` in the
+standard set) unless an assignment file names another material for its hash.
+The run logs a WARNING with the number of triangles that use this fallback.
+To choose materials, write a JSON file that maps hashes to material names, or
+export one with the viewer's "Material Assignment" button, and add it:
+
+.. code-block:: python
+
+   from _config import GeoTargets
+
+   config.add_material_assignment("my_assignment.json", GeoTargets.BLDG)
+
+``examples/material_assignment_example.json`` is a template. Several files can
+be added; the later file wins for a hash present in more than one. See
+:ref:`material-assignment-files`.
+
 Required Ordering
 -----------------
 
 The API enforces a strict ordering to ensure correctness:
 
-1. **Set default panels first** -- before adding any DU, RU, or UE.
-2. **Create DU before RU** -- each RU references a DU by ID.
-3. **Add waypoints to UE before calling** ``add_ue()`` -- at least one
+1. **Set default panels first** -- before adding any RU or UE.
+2. **Add waypoints to UE before calling** ``add_ue()`` -- at least one
    waypoint is required (unless using GPX sources).
 
 Violating these constraints raises a ``RuntimeError`` with a descriptive
@@ -165,25 +179,26 @@ message.
 Timeline Modes
 --------------
 
-**Duration / Interval (EM mode):**
+**Duration / Interval:**
 
 .. code-block:: python
 
    config.set_timeline(duration=10.0, interval=0.1)
 
-**Slots / Symbols (RAN mode):**
+**Slots / Symbols:**
 
 .. code-block:: python
 
-   config = SimConfig("scene.usd", SimMode.RAN, "assets.yml")
    config.set_timeline(slots_per_batch=10, realizations_per_slot=1)
 
-You cannot mix both modes.  RAN mode requires slots/symbols.
+You cannot mix the two timeline modes in one call.
 
 Database Tables
 ---------------
 
-Select which result tables to persist:
+Select which result tables to persist. Omitting these calls emits
+``opt_in_tables: []``: the simulation does not write CIRs, CFRs, or
+raypaths to ClickHouse, and ``export_results()`` has nothing to export.
 
 .. code-block:: python
 
@@ -193,8 +208,7 @@ Select which result tables to persist:
    config.add_tables_to_db(DBTable.RAYPATHS)
    config.add_table_option("raypaths", "full")
 
-Available tables: ``CIRS``, ``CFRS``, ``RAYPATHS``, ``TELEMETRY``
-(telemetry is RAN-mode only).
+Available tables: ``CIRS``, ``CFRS``, ``RAYPATHS``.
 
 S3 Configuration
 ----------------
@@ -207,10 +221,10 @@ storage).  The same ``S3Config`` object can be reused for Parquet export.
 
    s3 = S3Config(
        bucket="aerial-data",
-       provider="minio",        # "minio" or "aws"
-       endpoint_url="http://localhost:9002",
-       access_key="minioadmin",
-       secret_key="minioadmin",
+       provider="s3compatible", # "s3compatible" or "aws"
+       endpoint_url="http://localhost:9000",
+       access_key="aodtadmin",
+       secret_key="aodtadmin",
        region="us-east-1",      # default
    )
    config.set_s3_config(s3)

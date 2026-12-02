@@ -210,6 +210,9 @@ def fetch_sim_context_light(sim_yaml_str: str) -> SimContextLight:
 
     # Convert nested dicts into namespace-like objects for attribute access
     iceberg_config = _DictNamespace(iceberg_config)
+    # The simulation exports into the sim_id namespace when no database is set.
+    if not getattr(iceberg_config, "database", "") and db.get("sim_id"):
+        iceberg_config.database = db["sim_id"]
     if s3_config is not None:
         s3_config = _DictNamespace(s3_config)
 

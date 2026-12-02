@@ -7,6 +7,6 @@ import { type RouteConfig, index, route } from "@react-router/dev/routes";
 
 export default [
   index("routes/viewer.tsx"),
-  route("api/minio", "routes/api.minio.ts"),
+  route("api/s3", "routes/api.s3.ts"),
   route("api/iceberg", "routes/api.iceberg.ts"),
 ] satisfies RouteConfig;

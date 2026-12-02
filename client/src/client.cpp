@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "client.h"
 #include "logger.hpp"
@@ -8,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -134,6 +137,14 @@ struct ProgressBarTracker {
 
 } // namespace
 
+std::shared_ptr<::grpc::Channel>
+CreateDigitalTwinChannel(const std::string &server_address) {
+  ::grpc::ChannelArguments args;
+  args.SetMaxReceiveMessageSize(kGrpcMaxReceiveMessageBytes);
+  return ::grpc::CreateCustomChannel(
+      server_address, ::grpc::InsecureChannelCredentials(), args);
+}
+
 DigitalTwinClient::DigitalTwinClient(std::shared_ptr<::grpc::Channel> channel,
                                      bool force)
     : stub_(DTWorker::NewStub(channel)) {
@@ -183,6 +194,43 @@ bool DigitalTwinClient::Connect(bool force) {
   return true;
 }
 
+// The IPv4 address the default route leaves from: a UDP socket connected
+// toward a public address (nothing is sent) reports the local side. Falls
+// back to the hostname's first IPv4 address, then to the hostname itself.
+static std::string LocalRoutableIPv4() {
+  char ip[INET_ADDRSTRLEN] = {};
+  int sock = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in serv = {};
+  serv.sin_family = AF_INET;
+  serv.sin_port = htons(80);
+  inet_pton(AF_INET, "8.8.8.8", &serv.sin_addr);
+
+  if (sock >= 0 &&
+      connect(sock, reinterpret_cast<sockaddr *>(&serv), sizeof(serv)) == 0) {
+    struct sockaddr_in local = {};
+    socklen_t len = sizeof(local);
+    getsockname(sock, reinterpret_cast<sockaddr *>(&local), &len);
+    inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip));
+  } else {
+    char hostname[256] = {};
+    gethostname(hostname, sizeof(hostname) - 1);
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(hostname, nullptr, &hints, &res) == 0 && res) {
+      const auto *addr = reinterpret_cast<const sockaddr_in *>(res->ai_addr);
+      inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
+      freeaddrinfo(res);
+    } else {
+      std::snprintf(ip, sizeof(ip), "%s", hostname);
+    }
+  }
+  if (sock >= 0)
+    CLOSE_SOCKET(sock);
+  return ip;
+}
+
 bool DigitalTwinClient::NegotiateDataTransport() {
   LOG(INFO) << "\n=== Negotiate Data Transport ===";
 
@@ -196,57 +244,35 @@ bool DigitalTwinClient::NegotiateDataTransport() {
   // same-host detection works correctly regardless of container networking.
   {
     const char *explicit_host = std::getenv("AODT_HOST_IP");
-    if (explicit_host && explicit_host[0] != '\0') {
-      request.set_client_hostname(explicit_host);
-    } else {
-      int sock = socket(AF_INET, SOCK_DGRAM, 0);
-      struct sockaddr_in serv = {};
-      serv.sin_family = AF_INET;
-      serv.sin_port = htons(80);
-      inet_pton(AF_INET, "8.8.8.8", &serv.sin_addr);
-
-      char ip[INET_ADDRSTRLEN] = {};
-      if (sock >= 0 && connect(sock, reinterpret_cast<sockaddr *>(&serv),
-                               sizeof(serv)) == 0) {
-        struct sockaddr_in local = {};
-        socklen_t len = sizeof(local);
-        getsockname(sock, reinterpret_cast<sockaddr *>(&local), &len);
-        inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip));
-      } else {
-        char hostname[256];
-        gethostname(hostname, sizeof(hostname));
-        struct hostent *he = gethostbyname(hostname);
-        if (he && he->h_addr_list[0]) {
-          struct in_addr addr;
-          memcpy(&addr, he->h_addr_list[0], sizeof(addr));
-          strncpy(ip, inet_ntoa(addr), sizeof(ip) - 1);
-        } else {
-          strncpy(ip, hostname, sizeof(ip) - 1);
-        }
-      }
-      if (sock >= 0)
-        CLOSE_SOCKET(sock);
-      request.set_client_hostname(ip);
-    }
+    request.set_client_hostname(explicit_host && explicit_host[0] != '\0'
+                                    ? std::string(explicit_host)
+                                    : LocalRoutableIPv4());
   }
 
 #ifdef HAVE_CUDA
-  // Detect client GPU: uses whichever device the caller has set
-  // (via cudaSetDevice or CUDA
+  // Detect client GPU: uses whichever device the caller has set (via
+  // cudaSetDevice), defaulting to device 0 if none was set.
   int device_count = 0;
   cudaError_t cuda_err = cudaGetDeviceCount(&device_count);
+  bool gpu_ready = false;
   if (cuda_err == cudaSuccess && device_count > 0) {
-    has_gpu_ = true;
     int device_id = -1;
-    cudaGetDevice(&device_id);
+    cuda_err = cudaGetDevice(&device_id);
     cudaDeviceProp props;
-    cudaGetDeviceProperties(&props, device_id);
-    LOG(INFO) << "Client GPU: device " << device_id << " (" << props.name
-              << ")";
-    request.set_client_gpu_uuid(std::string(
-        reinterpret_cast<const char *>(&props.uuid), sizeof(props.uuid)));
-  } else {
-    has_gpu_ = false;
+    if (cuda_err == cudaSuccess)
+      cuda_err = cudaGetDeviceProperties(&props, device_id);
+    if (cuda_err == cudaSuccess) {
+      gpu_ready = true;
+      LOG(INFO) << "Client GPU: device " << device_id << " (" << props.name
+                << ")";
+      request.set_client_gpu_uuid(std::string(
+          reinterpret_cast<const char *>(&props.uuid), sizeof(props.uuid)));
+    } else {
+      LOG(ERROR) << "GPU detection failed: " << cudaGetErrorString(cuda_err);
+    }
+  }
+  has_gpu_ = gpu_ready;
+  if (!gpu_ready) {
     cudaGetLastError();
     LOG(INFO) << "No GPU detected on client";
     request.set_client_gpu_uuid("");
@@ -629,7 +655,7 @@ bool DigitalTwinClient::GetUEPositions(
 
   // Use std::visit to handle the variant and set the appropriate field
   std::visit(
-      [&](auto &&arg) {
+      [&](const auto &arg) {
         using T = std::decay_t<decltype(arg)>;
         if constexpr (std::is_same_v<T, SlotIndex>) {
           request.set_slot_index(arg.value);
@@ -681,7 +707,7 @@ bool DigitalTwinClient::GetUEPositions(
 static void SetMultiTemporalIndices(CIRResultsRequest &request,
                                     const MultiTemporalIndex &temporal_index) {
   std::visit(
-      [&](auto &&arg) {
+      [&](const auto &arg) {
         using T = std::decay_t<decltype(arg)>;
         if constexpr (std::is_same_v<T, SlotIndex>) {
           request.set_slot_index(arg.value);
@@ -721,8 +747,9 @@ static size_t GetTemporalIndexCount(const MultiTemporalIndex &temporal_index) {
 bool DigitalTwinClient::AllocateCIRResultsMemory(
     const std::vector<int> &ru_indices,
     const std::vector<std::vector<int>> &ue_indices_per_ru,
-    bool is_full_antenna_pair, CIRBatchAllocation &allocation,
-    int num_time_steps) {
+    bool write_cir_angles, bool is_full_antenna_pair,
+    CIRBatchAllocation &allocation, int num_time_steps,
+    bool allow_host_resident_results) {
   LOG(INFO) << "\n=== Allocate CIR Results Memory (Broadcast) ===";
   LOG(INFO) << "Allocating batch for " << num_time_steps
             << " time steps (same config)";
@@ -740,14 +767,16 @@ bool DigitalTwinClient::AllocateCIRResultsMemory(
 
   // Delegate to per-time-step implementation
   return AllocateCIRResultsMemory(ru_indices_per_ts, ue_indices_per_ts,
-                                  is_full_antenna_pair, allocation);
+                                  write_cir_angles, is_full_antenna_pair,
+                                  allocation, allow_host_resident_results);
 }
 
 // Per-time-step style: variable config per time step
 bool DigitalTwinClient::AllocateCIRResultsMemory(
     const std::vector<std::vector<int>> &ru_indices_per_ts,
     const std::vector<std::vector<std::vector<int>>> &ue_indices_per_ts,
-    bool is_full_antenna_pair, CIRBatchAllocation &allocation) {
+    bool write_cir_angles, bool is_full_antenna_pair,
+    CIRBatchAllocation &allocation, bool allow_host_resident_results) {
   int num_time_steps = static_cast<int>(ru_indices_per_ts.size());
   LOG(INFO) << "\n=== Allocate CIR Batch ===";
   LOG(INFO) << "Allocating batch for " << num_time_steps
@@ -779,6 +808,8 @@ bool DigitalTwinClient::AllocateCIRResultsMemory(
     }
   }
   request.set_is_full_antenna_pair(is_full_antenna_pair);
+  request.set_write_cir_angles(write_cir_angles);
+  request.set_allow_host_resident_results(allow_host_resident_results);
 
   CIRResultsAllocReply reply;
   ClientContext context;
@@ -790,6 +821,7 @@ bool DigitalTwinClient::AllocateCIRResultsMemory(
   if (status.ok() && reply.success()) {
     // Populate allocation struct
     allocation.mode = reply.transport_mode();
+    allocation.host_resident = reply.host_resident();
     allocation.values_ipc_handle = reply.values_ipc_handle();
     allocation.delays_ipc_handle = reply.delays_ipc_handle();
     allocation.angles_of_departure_ipc_handle =
@@ -955,6 +987,10 @@ bool DigitalTwinClient::AllocateCIRResultsMemory(
               << allocation.total_angles_of_departure_bytes << " bytes";
     LOG(INFO) << "  Total AOA buffer: "
               << allocation.total_angles_of_arrival_bytes << " bytes";
+    LOG(INFO) << "  Result buffers: "
+              << (allocation.host_resident ? "host-resident (slower to write "
+                                             "and to read)"
+                                           : "device-resident");
     LOG(INFO) << "  Memory allocation time: " << total_time << " ms";
 
     return true;
@@ -972,6 +1008,12 @@ bool DigitalTwinClient::AllocateCIRResultsMemory(
 bool DigitalTwinClient::DeallocateCIRResultsMemory(
     CIRBatchAllocation &allocation) {
   LOG(INFO) << "\n=== Deallocate CIR Results Memory ===";
+
+#ifdef HAVE_CUDA
+  // Unmap cached LOCAL_IPC mappings before the server frees the memory.
+  // Any outstanding gpu_view becomes invalid at this point (documented).
+  allocation.ipc_mappings.clear();
+#endif
   LOG(INFO) << "Deallocating batch (values: " << allocation.total_values_bytes
             << " bytes, delays: " << allocation.total_delays_bytes
             << " bytes, AOD: " << allocation.total_angles_of_departure_bytes
@@ -1190,9 +1232,12 @@ void DigitalTwinClient::PrintCIRResultsSample(void *values_gpu_ptr,
 ScopedBuffer DigitalTwinClient::FetchBuffer(CIRBatchAllocation &alloc,
                                             const std::string &buffer_type,
                                             MemoryType target) {
+  if (buffer_type == "angles_of_departure" ||
+      buffer_type == "angles_of_arrival") {
+    alloc.RequireCIRAngles();
+  }
 #ifdef HAVE_CUDA
   if (mode_ == dt_service::LOCAL_IPC) {
-    LOG(INFO) << "FetchBuffer " << buffer_type << " via CUDA IPC (zero-copy)";
     const std::string *handle = nullptr;
     if (buffer_type == "values") {
       handle = &alloc.values_ipc_handle;
@@ -1206,7 +1251,17 @@ ScopedBuffer DigitalTwinClient::FetchBuffer(CIRBatchAllocation &alloc,
       LOG(ERROR) << "Unknown CIR buffer_type: " << buffer_type;
       return ScopedBuffer::from_cpu(nullptr);
     }
-    return ScopedBuffer::from_ipc(*handle);
+    // Open the mapping once per buffer type and cache it on the allocation
+    // (CUDA forbids opening the same IPC handle twice in one process, and
+    // callers such as gpu_view need the mapping to outlive this call).
+    auto it = alloc.ipc_mappings.find(buffer_type);
+    if (it == alloc.ipc_mappings.end()) {
+      LOG(INFO) << "FetchBuffer " << buffer_type << " via CUDA IPC (zero-copy)";
+      it = alloc.ipc_mappings
+               .emplace(buffer_type, ScopedBuffer::from_ipc(*handle))
+               .first;
+    }
+    return ScopedBuffer::from_gpu(it->second.ptr); // non-owning view
   }
 #endif
 
@@ -1317,12 +1372,13 @@ ScopedBuffer DigitalTwinClient::FetchBuffer(CIRBatchAllocation &alloc,
       // inside this RPC until its UCX tag send completes, which requires
       // our UCX worker to be progressed for the rendezvous handshake.
       DataTransferPullReply pull_reply;
-      auto grpc_future = std::async(std::launch::async, [&]() {
-        ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() +
-                         std::chrono::seconds(10));
-        return stub_->RequestDataTransfer(&ctx, pull_req, &pull_reply);
-      });
+      auto grpc_future =
+          std::async(std::launch::async, [this, &pull_req, &pull_reply]() {
+            ClientContext ctx;
+            ctx.set_deadline(std::chrono::system_clock::now() +
+                             std::chrono::seconds(10));
+            return stub_->RequestDataTransfer(&ctx, pull_req, &pull_reply);
+          });
 
       LOG(INFO) << "  Waiting for UCX data transfer...";
       bool ok = ucx_transport_.WaitRecv(recv_req);
@@ -1695,43 +1751,43 @@ static void ValidatePrepareMapTask(const MapTask &task) {
 
 static void PopulateTerraformConfig(dt_service::TerraformConfig *proto,
                                     const TerraformConfig &cfg) {
-  if (cfg.terraform)
+  if (cfg.terraform.has_value())
     proto->set_terraform(*cfg.terraform);
-  if (cfg.pad_radius)
+  if (cfg.pad_radius.has_value())
     proto->set_pad_radius(*cfg.pad_radius);
-  if (cfg.pre_tessellation_length)
+  if (cfg.pre_tessellation_length.has_value())
     proto->set_pre_tessellation_length(*cfg.pre_tessellation_length);
-  if (cfg.pre_smooth_terrain)
+  if (cfg.pre_smooth_terrain.has_value())
     proto->set_pre_smooth_terrain(*cfg.pre_smooth_terrain);
-  if (cfg.pre_smooth_iters)
+  if (cfg.pre_smooth_iters.has_value())
     proto->set_pre_smooth_iters(*cfg.pre_smooth_iters);
-  if (cfg.pre_smooth_lambda)
+  if (cfg.pre_smooth_lambda.has_value())
     proto->set_pre_smooth_lambda(*cfg.pre_smooth_lambda);
-  if (cfg.terraform_smooth)
+  if (cfg.terraform_smooth.has_value())
     proto->set_terraform_smooth(*cfg.terraform_smooth);
-  if (cfg.terraform_smooth_iters)
+  if (cfg.terraform_smooth_iters.has_value())
     proto->set_terraform_smooth_iters(*cfg.terraform_smooth_iters);
-  if (cfg.terraform_smooth_lambda)
+  if (cfg.terraform_smooth_lambda.has_value())
     proto->set_terraform_smooth_lambda(*cfg.terraform_smooth_lambda);
-  if (cfg.terraform_smooth_radius)
+  if (cfg.terraform_smooth_radius.has_value())
     proto->set_terraform_smooth_radius(*cfg.terraform_smooth_radius);
   if (cfg.building_base_method)
     proto->set_building_base_method(*cfg.building_base_method);
-  if (cfg.base_merge_distance)
+  if (cfg.base_merge_distance.has_value())
     proto->set_base_merge_distance(*cfg.base_merge_distance);
-  if (cfg.base_influence_radius)
+  if (cfg.base_influence_radius.has_value())
     proto->set_base_influence_radius(*cfg.base_influence_radius);
-  if (cfg.base_influence_sigma)
+  if (cfg.base_influence_sigma.has_value())
     proto->set_base_influence_sigma(*cfg.base_influence_sigma);
-  if (cfg.base_smooth_iters)
+  if (cfg.base_smooth_iters.has_value())
     proto->set_base_smooth_iters(*cfg.base_smooth_iters);
-  if (cfg.adaptive_bands)
+  if (cfg.adaptive_bands.has_value())
     proto->set_adaptive_bands(*cfg.adaptive_bands);
-  if (cfg.near_radius)
+  if (cfg.near_radius.has_value())
     proto->set_near_radius(*cfg.near_radius);
-  if (cfg.near_tessellation_threshold)
+  if (cfg.near_tessellation_threshold.has_value())
     proto->set_near_tessellation_threshold(*cfg.near_tessellation_threshold);
-  if (cfg.far_tessellation_threshold)
+  if (cfg.far_tessellation_threshold.has_value())
     proto->set_far_tessellation_threshold(*cfg.far_tessellation_threshold);
 }
 
@@ -1744,19 +1800,20 @@ static void PopulateBaseTaskFields(ProtoTask *proto,
   proto->set_vegetation_density(base.vegetation_density);
   proto->set_vegetation_scale_min(base.vegetation_scale_min);
   proto->set_vegetation_scale_max(base.vegetation_scale_max);
-  if (base.cesium3dtiles_b3dm)
+  if (base.cesium3dtiles_b3dm.has_value())
     proto->set_cesium3dtiles_b3dm(*base.cesium3dtiles_b3dm);
-  if (base.cesium3dtiles_draco)
+  if (base.cesium3dtiles_draco.has_value())
     proto->set_cesium3dtiles_draco(*base.cesium3dtiles_draco);
-  if (base.cesium3dtiles_gzip)
+  if (base.cesium3dtiles_gzip.has_value())
     proto->set_cesium3dtiles_gzip(*base.cesium3dtiles_gzip);
-  if (base.cesium3dtiles_chunk_size)
+  if (base.cesium3dtiles_chunk_size.has_value())
     proto->set_cesium3dtiles_chunk_size(*base.cesium3dtiles_chunk_size);
   proto->set_cesium3dtiles_veg_instanced(base.cesium3dtiles_veg_instanced);
   proto->set_rough(base.rough);
   proto->set_include_elevation(*base.include_elevation);
   proto->set_disable_interiors(base.disable_interiors);
-  if (base.terrain_clip_margin)
+  proto->set_disable_mobility(base.disable_mobility);
+  if (base.terrain_clip_margin.has_value())
     proto->set_terrain_clip_margin(*base.terrain_clip_margin);
   if (base.terraform_config)
     PopulateTerraformConfig(proto->mutable_terraform_config(),
@@ -1780,7 +1837,7 @@ PrepareMapResult DigitalTwinClient::PrepareMap(const MapTask &task,
   PopulateS3Config(request.mutable_s3_config(), s3);
 
   std::visit(
-      [&](auto &&t) {
+      [&](const auto &t) {
         using T = std::decay_t<decltype(t)>;
         if constexpr (std::is_same_v<T, OSMTask>) {
           request.set_task_type("osm");

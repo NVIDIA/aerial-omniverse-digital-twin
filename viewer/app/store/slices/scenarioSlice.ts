@@ -8,6 +8,7 @@
  * Manages: network type, scenario name, scenario parameters
  */
 import type { ScenarioParams } from "@/types";
+import { DEFAULT_RAY_DISPLAY_PERCENT } from "@/utils/rayBudget";
 
 export interface ScenarioSlice {
   // State
@@ -41,7 +42,7 @@ export const createScenarioSlice = (
     emDiffuseType: "Lambertian",
     enableWidebandCFRs: true,
     emittedRays: 1,
-    maxPathsPerAntPair: 500,
+    maxPathsPerAntPair: 1000,
     rayBounces: 5,
 
     // Ray Visualization
@@ -49,6 +50,7 @@ export const createScenarioSlice = (
     maxDynamicRangeDB: 200,
     maxVisibleRayPaths: 500,
     raysSparsity: 1,
+    rayDisplayPercent: DEFAULT_RAY_DISPLAY_PERCENT,
     raysWidth: 20.0,
 
     // User Equipments

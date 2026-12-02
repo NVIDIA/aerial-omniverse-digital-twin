@@ -23,7 +23,7 @@ vi.mock("@/store/viewerStore", () => ({
   useViewerStore: {
     getState: vi.fn(() => ({
       updateScenarioParams: vi.fn(),
-      dataSourceType: "minio",
+      dataSourceType: "s3",
       scenarioParams: {
         raysSparsity: 1,
         maxVisibleRayPaths: 10,

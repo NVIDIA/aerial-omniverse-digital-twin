@@ -1,0 +1,63 @@
+{
+  "aerial_ue_initial_mech_azimuth": {
+    "displayName": "Initial Mech. Azimuth",
+    "doc": "Angle for the initial heading of the UE",
+    "value": 0.0
+  },
+  "aerial_ue_mech_tilt": {
+    "displayName": "Mech. tilt",
+    "doc": "Tilt angle for the deployed boresight",
+    "value": 45
+  },
+  "aerial_ue_panel_type": {
+    "displayName": "Panel Type",
+    "doc": "Type of installed antenna panel",
+    "value": 0
+  },
+  "aerial_ue_radiated_power": {
+    "displayName": "Radiated Power (dBm)",
+    "doc": "Total radiated power per component carrier",
+    "value": 26
+  },
+  "aerial_ue_manual": {
+    "displayName": "Manually created",
+    "doc": "Manually created UE",
+    "value": true
+  },
+  "height_m": {
+    "displayName": "Height (m)",
+    "value": 1.5
+  },
+  "radius_m": {
+    "displayName": "Receiver Radius (m)",
+    "value": 2.0
+  },
+  "xformOp_rotateXYZ": {
+    "value": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    }
+  },
+  "xformOp_scale": {
+    "value": {
+      "x": 1,
+      "y": 1,
+      "z": 1
+    }
+  },
+  "xformOp_translate": {
+    "value": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    }
+  },
+  "xformOpOrder": {
+    "value": [
+      "xformOp:translate",
+      "xformOp:rotateXYZ",
+      "xformOp:scale"
+    ]
+  }
+}

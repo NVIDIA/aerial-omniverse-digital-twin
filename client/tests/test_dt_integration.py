@@ -2,15 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Integration tests for the Digital Twin Client library (dt_client).
+Integration tests for the Digital Twin Client library (aodt_client).
 
 Requires a running DT server. Set DT_SERVER_ADDRESS=<host>:<port> before running.
 
 Usage:
   DT_SERVER_ADDRESS=worker:50051 pytest client/tests/test_dt_integration.py -v -s
 
-Use the E2E script (in the worker repo) which handles server setup automatically:
-  ./tests/dt_e2e/run_e2e_dt_tests.sh
+Use the E2E script, which handles server setup automatically:
+  ./e2e/dt_e2e/run_e2e_dt_tests.sh
 """
 import argparse
 import logging
@@ -22,8 +22,8 @@ import numpy as np
 import pytest
 import yaml
 
-import dt_client
-from dt_client import SlotIndex, SlotIndices, TimeStepIndex, TimeStepIndices
+import aodt_client
+from aodt_client import SlotIndex, SlotIndices, TimeStepIndex, TimeStepIndices
 
 _THIS_DIR = Path(__file__).parent
 _EXAMPLES_DIR = _THIS_DIR.parent / "examples"
@@ -49,7 +49,7 @@ class ClientSessionHelper:
             pytest.skip("DT_SERVER_ADDRESS not set")
         if self.client is not None:
             self.release()
-        self.client = dt_client.DigitalTwinClient(address, force=True)
+        self.client = aodt_client.DigitalTwinClient(address, force=True)
         return self.client
 
     def ensure_scenario(self, yaml_content: str, mode: str):
@@ -117,7 +117,6 @@ def test_yaml_content(request, test_yaml_path) -> tuple[str, str]:
             scenario_attrs.pop('sim_samples_per_slot', None)
             scenario_attrs['sim_duration'] = 1
             scenario_attrs['sim_interval'] = 0.1
-            scenario_attrs['sim_is_full'] = False
             scenario_attrs['sim_simulation_mode'] = 0  # 0 = duration/interval, 1 = slot/symbol
             logging.info("[CLIENT] Configured YAML for INTERVAL mode (duration=1s, interval=0.1s)")
         else:
@@ -239,12 +238,19 @@ class TestMultiTimeStepCIR:
         num_time_steps = 3
 
         cir_allocation = client.allocate_cirs_memory(
-            ru_indices, ue_indices_per_ru, False, num_time_steps
+            ru_indices,
+            ue_indices_per_ru,
+            write_cir_angles=True,
+            is_full_antenna_pair=False,
+            num_time_steps=num_time_steps,
         )
         assert cir_allocation.num_time_steps == num_time_steps
         assert len(cir_allocation.ru_indices_per_ts) == num_time_steps
         assert cir_allocation.total_values_bytes > 0
         assert cir_allocation.total_delays_bytes > 0
+        assert cir_allocation.validate_angles_allocation is True
+        assert cir_allocation.total_angles_of_departure_bytes > 0
+        assert cir_allocation.total_angles_of_arrival_bytes > 0
 
         try:
             indices_to_compute = [0, 2, 4] if not is_slot_mode else [2, 5, 7]
@@ -262,9 +268,17 @@ class TestMultiTimeStepCIR:
                     assert len(delays.shape) == 7, f"CIR delays should have 7 dims for {mode_name} {temporal_idx}, RU {ru_idx}"
                     assert np.any(np.abs(values[..., 0]) > 0), "CIR values first tap should be non-zero"
                     assert np.any(delays[..., 0] != 0), "CIR delays first tap should be non-zero"
+                    aod = client.to_numpy(
+                        cir_allocation, temporal_idx, ru_idx, "angles_of_departure"
+                    )
+                    aoa = client.to_numpy(
+                        cir_allocation, temporal_idx, ru_idx, "angles_of_arrival"
+                    )
+                    assert aod.shape[-1] == 2 and aoa.shape[-1] == 2
 
             cir_data = client.to_numpy_all_cir(cir_allocation)
             assert 'values' in cir_data and 'delays' in cir_data
+            assert cir_data['angles_of_departure'] and cir_data['angles_of_arrival']
             for temporal_idx in cir_allocation.temporal_indices:
                 assert temporal_idx in cir_data['values']
                 assert temporal_idx in cir_data['delays']
@@ -291,7 +305,12 @@ class TestMultiTimeStepCIR:
         ru_indices_per_ts = [[0, 1], [0, 1], [0, 1]]
         ue_indices_per_ts = [[[0, 1], [0, 2]], [[0, 1, 2], [1]], [[0], [0, 1, 2]]]
 
-        cir_allocation = client.allocate_cirs_memory(ru_indices_per_ts, ue_indices_per_ts, False)
+        cir_allocation = client.allocate_cirs_memory(
+            ru_indices_per_ts,
+            ue_indices_per_ts,
+            write_cir_angles=True,
+            is_full_antenna_pair=False,
+        )
         num_time_steps = len(ru_indices_per_ts)
         assert cir_allocation.num_time_steps == num_time_steps
 
@@ -359,7 +378,12 @@ class TestClientWorkflow:
 
         ru_indices = [0, 1] if num_rus >= 2 else [0]
         ue_indices_per_ru = [[0, 1, 2]] * len(ru_indices) if num_ues >= 3 else [[0]] * len(ru_indices)
-        cir_allocation = client.allocate_cirs_memory(ru_indices, ue_indices_per_ru, False)
+        cir_allocation = client.allocate_cirs_memory(
+            ru_indices,
+            ue_indices_per_ru,
+            write_cir_angles=True,
+            is_full_antenna_pair=False,
+        )
         try:
             client.get_cirs(
                 cir_allocation, batch_index=0,
@@ -369,6 +393,58 @@ class TestClientWorkflow:
                 values = client.to_numpy(cir_allocation, 0, ru_idx, "values")
                 delays = client.to_numpy(cir_allocation, 0, ru_idx, "delays")
                 assert values.size > 0 and delays.size > 0
+        finally:
+            client.deallocate_cirs_memory(cir_allocation)
+
+
+class TestCIRAngleAllocation:
+    """Allocation-time CIR angle layout contract."""
+
+    @pytest.fixture(autouse=True)
+    def _ensure_scenario(self, test_yaml_content: tuple[str, str]) -> None:
+        """Reconnect if an earlier test released the shared session."""
+        yaml_content, mode = test_yaml_content
+        session.ensure_scenario(yaml_content, mode)
+
+    def test_allocate_cirs_memory_requires_write_cir_angles(self) -> None:
+        """Omitting write_cir_angles is a TypeError on the Python binding."""
+        with pytest.raises(TypeError):
+            session.client.allocate_cirs_memory([0], [[0]])
+
+    def test_allocate_cirs_memory_flags_are_keyword_only(self) -> None:
+        """Positional write_cir_angles is a TypeError on the Python binding."""
+        with pytest.raises(TypeError):
+            session.client.allocate_cirs_memory([0], [[0]], True)
+
+    def test_write_cir_angles_false_is_absence_safe(self) -> None:
+        """Angle-off allocations complete and guard individual angle access."""
+        client = session.client
+        ru_indices = [0]
+        ue_indices_per_ru = [[0]]
+        cir_allocation = client.allocate_cirs_memory(
+            ru_indices,
+            ue_indices_per_ru,
+            write_cir_angles=False,
+            is_full_antenna_pair=False,
+        )
+        try:
+            assert cir_allocation.validate_angles_allocation is False
+            assert cir_allocation.total_angles_of_departure_bytes == 0
+            assert cir_allocation.total_angles_of_arrival_bytes == 0
+            is_slot_mode = session.status["is_slot_symbol_mode"]
+            client.get_cirs(
+                cir_allocation,
+                batch_index=0,
+                temporal_index=get_temporal_index(0, is_slot_mode),
+            )
+            values = client.to_numpy(cir_allocation, 0, 0, "values")
+            delays = client.to_numpy(cir_allocation, 0, 0, "delays")
+            assert values.size > 0 and delays.size > 0
+            with pytest.raises(RuntimeError, match="CIR angles are unavailable"):
+                client.to_numpy(cir_allocation, 0, 0, "angles_of_departure")
+            cir_data = client.to_numpy_all_cir(cir_allocation)
+            assert cir_data["angles_of_departure"] == {}
+            assert cir_data["angles_of_arrival"] == {}
         finally:
             client.deallocate_cirs_memory(cir_allocation)
 
@@ -385,11 +461,12 @@ class TestExampleScripts:
             pytest.fail(f"Failed to import gen_example_yaml_string: {e}")
 
         s3 = S3Args(
-            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://minio:9000"),
+            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://local-s3:9000"),
             s3_bucket="aerial-data",
-            s3_provider="minio",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_provider="s3compatible",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
+            s3_region="us-east-1",
         )
         yaml_content, ret = gen_example_yaml_string(
             scene="plateau/tokyo_small.usd",
@@ -442,11 +519,12 @@ class TestExampleScripts:
             scene="test_data/maps/tokyo",
             asset_config=str(_EXAMPLE_ASSET_CONFIG),
             sim_id="cicd_test_dt_db",
-            s3_provider="minio",
-            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://minio:9000"),
+            s3_provider="s3compatible",
+            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://local-s3:9000"),
             s3_bucket="aerial-data",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
+            s3_region="us-east-1",
             iceberg_catalog_type="rest",
             iceberg_uri=os.environ.get("NESSIE_URI", "http://nessie:19120/iceberg"),
         )
@@ -471,11 +549,12 @@ class TestExampleScripts:
             yaml_file="",
             scene="test_data/maps/tokyo",
             asset_config=str(_EXAMPLE_ASSET_CONFIG),
-            s3_provider="minio",
-            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://minio:9000"),
+            s3_provider="s3compatible",
+            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://local-s3:9000"),
             s3_bucket="aerial-data",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
+            s3_region="us-east-1",
             iceberg_catalog_type="rest",
             iceberg_uri=os.environ.get("NESSIE_URI", "http://nessie:19120/iceberg"),
         )
@@ -500,11 +579,12 @@ class TestExampleScripts:
             yaml_file="",
             scene="test_data/maps/tokyo",
             asset_config=str(_EXAMPLE_ASSET_CONFIG),
-            s3_provider="minio",
-            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://minio:9000"),
+            s3_provider="s3compatible",
+            s3_endpoint=os.environ.get("S3_ENDPOINT", "http://local-s3:9000"),
             s3_bucket="aerial-data",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
+            s3_region="us-east-1",
             iceberg_catalog_type="rest",
             iceberg_uri=os.environ.get("NESSIE_URI", "http://nessie:19120/iceberg"),
         )
@@ -534,7 +614,7 @@ class TestRemoteUcxPath:
         address = os.environ.get("DT_SERVER_ADDRESS")
         if not address:
             pytest.skip("DT_SERVER_ADDRESS not set")
-        client = dt_client.DigitalTwinClient(address, force=True)
+        client = aodt_client.DigitalTwinClient(address, force=True)
         start_ok = client.start(yaml_content)
         if not start_ok:
             pytest.fail("client.start() returned False for UCX test")
@@ -556,7 +636,11 @@ class TestRemoteUcxPath:
         temporal_indices = get_temporal_indices(indices_to_compute, is_slot_mode)
 
         cir_allocation = client.allocate_cirs_memory(
-            ru_indices, ue_indices_per_ru, False, num_time_steps
+            ru_indices,
+            ue_indices_per_ru,
+            write_cir_angles=True,
+            is_full_antenna_pair=False,
+            num_time_steps=num_time_steps,
         )
         try:
             client.get_cirs(cir_allocation, batch_index=0, temporal_index=temporal_indices)

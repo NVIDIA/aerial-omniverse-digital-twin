@@ -7,23 +7,34 @@
  * Unit tests for YML Configuration Loader
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import * as Cesium from "cesium";
 import {
   applyYmlConfig,
+  applyYmlContent,
   clearAllEntities,
   serializeToYml,
   initEntitySync,
+  applyAndLoadSimulation,
+  suppressSync,
+  resumeSync,
+  SIMULATION_LOADED_EVENT,
   YML_STORAGE_UPDATED_EVENT,
-  extractMinioFieldsFromYml,
+  extractS3FieldsFromYml,
+  normalizeS3Provider,
+  sampleGroundHeights,
+  clearGroundHeightCache,
+  sampleRuRoofHeights,
 } from "./ymlConfigLoader";
-import { normalizeRuPanelTypeKey } from "@/utils/ruDuAutoAssign";
+import { normalizeRuPanelTypeKey } from "@/utils/ruPanelUtils";
 import { radioUnitManager } from "./radioUnitManager";
-import { distributedUnitManager } from "./distributedUnitManager";
 import { userEquipmentManager } from "./userEquipmentManager";
 import { panelManager } from "./panelManager";
 import { scattererManager } from "./scattererManager";
 import { raypathManager } from "./raypathManager";
 import { spawnZoneManager } from "./spawnZoneManager";
+import { databaseManager } from "./databaseManager";
 import { useViewerStore } from "@/store/viewerStore";
+import { s3Client } from "@/services/database";
 import jsYaml from "js-yaml";
 
 // Mock Cesium (already mocked in setup.ts, but we need localToCartographic)
@@ -36,6 +47,23 @@ vi.mock("@/services/cesium", () => ({
       position[1] / 100,
       position[2] / 100,
     );
+  },
+  setCoordinateConfig: vi.fn(async () => {}),
+  canSampleTerrain: (provider: any) => !!(provider && provider.availability),
+}));
+
+const tileManagerMock = vi.hoisted(() => ({
+  tilesets: new Map<string, any>(),
+  listeners: [] as ((id: string) => void)[],
+}));
+
+vi.mock("@/components/layers/TileManager", () => ({
+  getLoadedTilesets: () => tileManagerMock.tilesets,
+  tilesetLoaded: {
+    addEventListener: (listener: (id: string) => void) => {
+      tileManagerMock.listeners.push(listener);
+      return () => {};
+    },
   },
 }));
 
@@ -50,19 +78,6 @@ db:
   db_port: 9000
 
 sim:
-  DUs:
-    add:
-    - id: 1
-      pos:
-        x: 0
-        y: 0.0
-        z: 100.0
-    update:
-    - attributes:
-        aerial_du_num_antennas: 2
-        aerial_du_reference_freq: 3660
-      ids:
-      - '*'
   Panels:
     add:
     - id: 1
@@ -99,12 +114,15 @@ sim:
         lon: 139.74359349161577
     update:
     - attributes:
+        aerial_gnb_fft_size: 256
+        aerial_gnb_subcarrier_spacing: 60
         aerial_gnb_mech_azimuth: 1
       ids:
       - '*'
   Scenario:
     update:
     - attributes:
+        sim_simulation_mode: 0
         sim_duration: 0.3
         sim_interval: 0.1
         sim_num_procedural_ues: 2
@@ -175,56 +193,84 @@ sim:
 
 const EMPTY_YML = ``;
 
-const MINIO_MERGE_YML = `
+const S3_MERGE_YML = `
 db:
   parquet_export:
     iceberg:
       catalog_uri: http://catalog.example.local:19120/iceberg/
   s3_config:
-    access_key: minioadmin
+    access_key: aodtadmin
     bucket: parquet-export-test
     endpoint_url: http://s3.example.local:9020
-    provider: minio
+    provider: s3compatible
     region: us-east-1
-    secret_key: minioadmin
+    secret_key: aodtadmin
 sim:
-  DUs:
+  RUs:
     add:
     - id: 1
       pos:
-        x: 0
-        y: 0
-        z: 0
+        lat: 35
+        lon: 139
 `;
 
 // ============================================================================
 // Tests
 // ============================================================================
 
-describe("extractMinioFieldsFromYml", () => {
+describe("extractS3FieldsFromYml", () => {
   it("reads db.parquet_export.iceberg.catalog_uri and db.s3_config", () => {
-    const parsed = jsYaml.load(MINIO_MERGE_YML) as Record<string, unknown>;
-    const fields = extractMinioFieldsFromYml(parsed);
+    const parsed = jsYaml.load(S3_MERGE_YML) as Record<string, unknown>;
+    const fields = extractS3FieldsFromYml(parsed);
     expect(fields.catalogUri).toBe(
       "http://catalog.example.local:19120/iceberg/",
     );
     expect(fields.s3Endpoint).toBe("http://s3.example.local:9020");
     expect(fields.s3BucketName).toBe("parquet-export-test");
-    expect(fields.s3Provider).toBe("minio");
-    expect(fields.accessKey).toBe("minioadmin");
-    expect(fields.secretKey).toBe("minioadmin");
+    expect(fields.s3Provider).toBe("s3compatible");
+    expect(fields.accessKey).toBe("aodtadmin");
+    expect(fields.secretKey).toBe("aodtadmin");
   });
 
   it("returns empty when db is missing", () => {
-    expect(extractMinioFieldsFromYml({ sim: {} })).toEqual({});
+    expect(extractS3FieldsFromYml({ sim: {} })).toEqual({});
   });
+
+  it.each(["minio", "versity"])(
+    "does not map legacy provider %s to s3compatible",
+    (legacy) => {
+      const parsed = jsYaml.load(
+        S3_MERGE_YML.replace("provider: s3compatible", `provider: ${legacy}`),
+      ) as Record<string, unknown>;
+      const fields = extractS3FieldsFromYml(parsed);
+      expect(fields.s3Provider).toBeUndefined();
+      expect(fields.s3Endpoint).toBe("http://s3.example.local:9020");
+    },
+  );
+});
+
+describe("normalizeS3Provider", () => {
+  it.each([
+    ["aws", "aws"],
+    ["AWS", "aws"],
+    ["s3compatible", "s3compatible"],
+    ["S3Compatible", "s3compatible"],
+  ])("accepts %s as %s", (input, expected) => {
+    expect(normalizeS3Provider(input)).toBe(expected);
+  });
+
+  it.each([["minio"], ["versity"], [""], [undefined], [42]])(
+    "rejects %s",
+    (input) => {
+      expect(normalizeS3Provider(input)).toBeUndefined();
+    },
+  );
 });
 
 describe("applyYmlConfig", () => {
   beforeEach(() => {
     // Clear all managers
     radioUnitManager.clear();
-    distributedUnitManager.clear();
     userEquipmentManager.clear();
     panelManager.clear();
     scattererManager.clear();
@@ -232,19 +278,39 @@ describe("applyYmlConfig", () => {
     spawnZoneManager.clear();
   });
 
-  describe("MinIO settings from YML db", () => {
+  it("ends an open waypoint edit so Done cannot overwrite a reloaded UE", () => {
+    applyYmlConfig(FULL_YML_CONFIG);
+    const [ueId] = [...userEquipmentManager.getAll().keys()];
+    const route = userEquipmentManager.get(ueId)!.waypoints;
+    useViewerStore.setState({
+      waypointEditingId: ueId,
+      waypointEditingPoints: [
+        { lat: 0, lon: 0, terrainHeight: 0, offsetHeight: 1.5 },
+      ],
+    });
+
+    applyYmlConfig(FULL_YML_CONFIG);
+    useViewerStore.getState().commitWaypoints();
+
+    expect(useViewerStore.getState().waypointEditingId).toBeNull();
+    expect(userEquipmentManager.get(ueId)!.waypoints).toHaveLength(
+      route.length,
+    );
+  });
+
+  describe("S3 settings from YML db", () => {
     beforeEach(() => {
-      localStorage.removeItem("minio_settings");
+      localStorage.removeItem("s3_settings");
     });
 
-    it("does not write YAML db fields into minio_settings localStorage", () => {
-      applyYmlConfig(MINIO_MERGE_YML);
-      expect(localStorage.getItem("minio_settings")).toBeNull();
+    it("does not write YAML db fields into s3_settings localStorage", () => {
+      applyYmlConfig(S3_MERGE_YML);
+      expect(localStorage.getItem("s3_settings")).toBeNull();
     });
 
-    it("keeps existing minio_settings unchanged when applying YAML", () => {
+    it("keeps existing s3_settings unchanged when applying YAML", () => {
       localStorage.setItem(
-        "minio_settings",
+        "s3_settings",
         JSON.stringify({
           catalogUri: "http://user-catalog/",
           s3Endpoint: "http://user-s3:9000",
@@ -252,10 +318,8 @@ describe("applyYmlConfig", () => {
           s3Provider: "aws",
         }),
       );
-      applyYmlConfig(MINIO_MERGE_YML);
-      const saved = JSON.parse(
-        localStorage.getItem("minio_settings") as string,
-      );
+      applyYmlConfig(S3_MERGE_YML);
+      const saved = JSON.parse(localStorage.getItem("s3_settings") as string);
       expect(saved.catalogUri).toBe("http://user-catalog/");
       expect(saved.s3Endpoint).toBe("http://user-s3:9000");
       expect(saved.warehouse).toBe("user-warehouse");
@@ -267,12 +331,12 @@ describe("applyYmlConfig", () => {
     beforeEach(() => {
       localStorage.removeItem("gis_scene_url");
       localStorage.setItem(
-        "minio_settings",
+        "s3_settings",
         JSON.stringify({
           s3Endpoint: "http://test:9000",
           catalogUri: "",
           s3BucketName: "",
-          s3Provider: "minio",
+          s3Provider: "s3compatible",
         }),
       );
     });
@@ -283,10 +347,10 @@ gis:
   scene:
     scene_url: gis_samples_v6/tokyo_flat/viz/tiles
 sim:
-  DUs:
+  RUs:
     add:
     - id: 1
-      pos: { x: 0, y: 0, z: 0 }
+      pos: { lat: 35, lon: 139 }
 `;
       applyYmlConfig(yml);
       expect(localStorage.getItem("gis_scene_url")).toBe(
@@ -316,17 +380,9 @@ sim:
       expect(Number.isFinite(ru!.position.cartographic.latitude)).toBe(true);
     });
 
-    it("parses DU/RU/UE positions under pos without throwing", () => {
+    it("parses RU and UE positions under pos without throwing", () => {
       const yml = `
 sim:
-  DUs:
-    add:
-    - id: 1
-      pos:
-        pos:
-          x: 0.0
-          y: 0.0
-          z: 100.0
   RUs:
     add:
     - id: 1
@@ -344,22 +400,13 @@ sim:
         speed: 0.0
 `;
       expect(() => applyYmlConfig(yml)).not.toThrow();
-      expect(distributedUnitManager.getAll().get(1)).toBeDefined();
       expect(radioUnitManager.getAll().get(1)).toBeDefined();
       expect(userEquipmentManager.getAll().get(1)).toBeDefined();
     });
 
-    it("parses nested position.pos (AODT-style) for DU xyz and RU lat/lon", () => {
+    it("parses nested position.pos for RU lat/lon", () => {
       const yml = `
 sim:
-  DUs:
-    add:
-    - id: 2
-      position:
-        pos:
-          x: 0.0
-          'y': 0.0
-          z: 100.0
   RUs:
     add:
     - id: 2
@@ -369,56 +416,30 @@ sim:
           lon: 139.74530874157455
 `;
       applyYmlConfig(yml);
-      expect(distributedUnitManager.getAll().get(2)).toBeDefined();
       expect(radioUnitManager.getAll().get(2)).toBeDefined();
     });
 
-    it("parses DU geographic alt and legacy height alias", () => {
+    it("maps RU waveform attributes in kHz", () => {
       const yml = `
 sim:
-  DUs:
-    add:
-    - id: 9
-      pos:
-        lat: 35.0
-        lon: 139.0
-        alt: 12.5
-`;
-      applyYmlConfig(yml);
-      const du = distributedUnitManager.getAll().get(9)!;
-      expect(du.position.cartographic.height).toBeCloseTo(12.5);
-
-      distributedUnitManager.clear();
-      const ymlLegacy = `
-sim:
-  DUs:
-    add:
-    - id: 9
-      pos:
-        lat: 35.0
-        lon: 139.0
-        height: 44.0
-`;
-      applyYmlConfig(ymlLegacy);
-      const du2 = distributedUnitManager.getAll().get(9)!;
-      expect(du2.position.cartographic.height).toBeCloseTo(44.0);
-    });
-
-    it("maps aerial_du_reference_freq from DU update", () => {
-      const yml = `
-sim:
-  DUs:
+  RUs:
     add:
     - id: 4
-      pos: { x: 0, y: 0, z: 0 }
+      pos:
+        lat: 35.0
+        lon: 139.0
     update:
     - attributes:
-        aerial_du_reference_freq: 3660
+        aerial_gnb_fft_size: 256
+        aerial_gnb_subcarrier_spacing: 60
       ids:
       - 4
 `;
       applyYmlConfig(yml);
-      expect(distributedUnitManager.getAll().get(4)!.referenceFreq).toBe(3660);
+      expect(radioUnitManager.getAll().get(4)).toMatchObject({
+        fftSize: 256,
+        subcarrierSpacingKHz: 60,
+      });
     });
   });
 
@@ -426,24 +447,10 @@ sim:
     it("should create all entity types from a full YML config", () => {
       const result = applyYmlConfig(FULL_YML_CONFIG);
 
-      expect(result.distributedUnits).toBe(1);
       expect(result.panels).toBe(2);
       expect(result.radioUnits).toBe(2);
       expect(result.userEquipments).toBe(2);
       expect(result.scenarioUpdated).toBe(true);
-    });
-
-    it("should populate the distributed unit manager", () => {
-      applyYmlConfig(FULL_YML_CONFIG);
-
-      const dus = distributedUnitManager.getAll();
-      expect(dus.size).toBe(1);
-
-      const du = dus.get(1)!;
-      expect(du.id).toBe(1);
-      // Update applied: aerial_du_num_antennas: 2
-      expect(du.numAntennas).toBe(2);
-      expect(du.referenceFreq).toBe(3660);
     });
 
     it("should populate the panel manager with updates applied", () => {
@@ -475,6 +482,8 @@ sim:
       expect(ru1.id).toBe(1);
       // Update applied to all: aerial_gnb_mech_azimuth: 1
       expect(ru1.mechAzimuth).toBe(1);
+      expect(ru1.fftSize).toBe(256);
+      expect(ru1.subcarrierSpacingKHz).toBe(60);
 
       const ru2 = rus.get(2)!;
       expect(ru2.mechAzimuth).toBe(1);
@@ -489,7 +498,6 @@ sim:
       expect(ru.mechTilt).toBe(0.0);
       expect(ru.radiatedPower).toBe(43.0);
       expect(ru.enableRays).toBe(true);
-      expect(ru.duId).toBe(-1);
     });
 
     it("should populate the user equipment manager", () => {
@@ -576,9 +584,9 @@ gis:
               position: { cartographic: {} as any, terrainHeight: 0 },
               orientation: {} as any,
               cellId: 99,
-              duId: -1,
-              duManualAssign: false,
               enableRays: true,
+              fftSize: 4096,
+              subcarrierSpacingKHz: 30,
               height: 2.5,
               mechAzimuth: 0,
               mechTilt: 0,
@@ -629,7 +637,6 @@ gis:
       const result = applyYmlConfig(MINIMAL_YML_CONFIG);
 
       expect(result.radioUnits).toBe(1);
-      expect(result.distributedUnits).toBe(0);
       expect(result.panels).toBe(0);
       expect(result.userEquipments).toBe(0);
       expect(result.scenarioUpdated).toBe(false);
@@ -644,6 +651,8 @@ gis:
       expect(ru.height).toBe(2.5);
       expect(ru.radiatedPower).toBe(43.0);
       expect(ru.panelType).toBe("panel_02");
+      expect(ru.fftSize).toBe(4096);
+      expect(ru.subcarrierSpacingKHz).toBe(30);
     });
   });
 
@@ -651,7 +660,6 @@ gis:
     it("should return zero counts when there is no sim section", () => {
       const result = applyYmlConfig(NO_SIM_YML);
 
-      expect(result.distributedUnits).toBe(0);
       expect(result.panels).toBe(0);
       expect(result.radioUnits).toBe(0);
       expect(result.userEquipments).toBe(0);
@@ -707,53 +715,42 @@ sim:
     });
   });
 
-  describe("DU default properties", () => {
-    it("should apply default DU properties", () => {
+  describe("RU waveform properties", () => {
+    it("should apply default RU waveform properties", () => {
       const yml = `
 sim:
-  DUs:
+  RUs:
     add:
     - id: 5
       pos:
-        x: 10
-        y: 20
-        z: 30
+        lat: 35
+        lon: 139
 `;
       applyYmlConfig(yml);
 
-      const du = distributedUnitManager.getAll().get(5)!;
-      expect(du.id).toBe(5);
-      expect(du.subcarrierSpacing).toBe(30000);
-      expect(du.fftSize).toBe(4096);
-      expect(du.numAntennas).toBe(4);
-      expect(du.maxChannelBandwidth).toBe(100);
+      const ru = radioUnitManager.getAll().get(5)!;
+      expect(ru.fftSize).toBe(4096);
+      expect(ru.subcarrierSpacingKHz).toBe(30);
     });
 
-    it("normalizes aerial_du_subcarrier_spacing from kHz or Hz YAML forms", () => {
+    it("keeps aerial_gnb_subcarrier_spacing in kHz", () => {
       const yml = `
 sim:
-  DUs:
+  RUs:
     add:
       - id: 1
-        pos: { x: 0, y: 0, z: 0 }
-      - id: 2
-        pos: { x: 1, y: 0, z: 0 }
+        pos: { lat: 35, lon: 139 }
     update:
       - attributes:
-          aerial_du_subcarrier_spacing: 30
+          aerial_gnb_fft_size: 1024
+          aerial_gnb_subcarrier_spacing: 120
         ids: [1]
-      - attributes:
-          aerial_du_subcarrier_spacing: 30000
-        ids: [2]
 `;
       applyYmlConfig(yml);
 
-      expect(distributedUnitManager.getAll().get(1)!.subcarrierSpacing).toBe(
-        30000,
-      );
-      expect(distributedUnitManager.getAll().get(2)!.subcarrierSpacing).toBe(
-        30000,
-      );
+      const ru = radioUnitManager.getAll().get(1)!;
+      expect(ru.fftSize).toBe(1024);
+      expect(ru.subcarrierSpacingKHz).toBe(120);
     });
   });
 
@@ -875,7 +872,7 @@ sim:
   });
 
   describe("Time index generation", () => {
-    it("should generate duration-based time indices (sim_is_full = false)", () => {
+    it("should generate duration-based time indices (sim_simulation_mode = 0)", () => {
       const result = applyYmlConfig(FULL_YML_CONFIG);
 
       // FULL_YML_CONFIG has sim_duration: 0.3, sim_interval: 0.1
@@ -910,13 +907,13 @@ sim:
       });
     });
 
-    it("should generate slot-based time indices (sim_is_full = true)", () => {
+    it("should generate slot-based time indices (sim_simulation_mode = 1)", () => {
       const yml = `
 sim:
   Scenario:
     update:
     - attributes:
-        sim_is_full: true
+        sim_simulation_mode: 1
         sim_slots_per_batch: 3
         sim_batches: 2
 `;
@@ -982,27 +979,28 @@ sim:
       expect(ymlTimeData).toBeNull();
     });
 
-    it("should map sim_is_full to simulationMode in scenario params", () => {
+    it("should map sim_simulation_mode to simulationMode in scenario params", () => {
       const ymlSlots = `
 sim:
   Scenario:
     update:
     - attributes:
-        sim_is_full: true
+        sim_simulation_mode: 1
         sim_slots_per_batch: 2
+        sim_samples_per_slot: 14
         sim_batches: 1
 `;
       applyYmlConfig(ymlSlots);
-      expect(useViewerStore.getState().scenarioParams.simulationMode).toBe(
-        "Slots",
-      );
+      const slotParams = useViewerStore.getState().scenarioParams;
+      expect(slotParams.simulationMode).toBe("Slots");
+      expect(slotParams.samplesPerSlot).toBe(14);
 
       const ymlDuration = `
 sim:
   Scenario:
     update:
     - attributes:
-        sim_is_full: false
+        sim_simulation_mode: 0
         sim_duration: 1.0
         sim_interval: 0.5
 `;
@@ -1059,7 +1057,6 @@ sim:
 describe("clearAllEntities", () => {
   beforeEach(() => {
     radioUnitManager.clear();
-    distributedUnitManager.clear();
     userEquipmentManager.clear();
     panelManager.clear();
     scattererManager.clear();
@@ -1071,20 +1068,34 @@ describe("clearAllEntities", () => {
     // Pre-populate managers via a config
     applyYmlConfig(FULL_YML_CONFIG);
 
-    expect(distributedUnitManager.getAll().size).toBeGreaterThan(0);
     expect(panelManager.getAll().size).toBeGreaterThan(0);
     expect(radioUnitManager.getAll().size).toBeGreaterThan(0);
     expect(userEquipmentManager.getAll().size).toBeGreaterThan(0);
 
     clearAllEntities();
 
-    expect(distributedUnitManager.getAll().size).toBe(0);
     expect(panelManager.getAll().size).toBe(0);
     expect(radioUnitManager.getAll().size).toBe(0);
     expect(userEquipmentManager.getAll().size).toBe(0);
     expect(scattererManager.getAll().size).toBe(0);
     expect(raypathManager.getAll().length).toBe(0);
     expect(spawnZoneManager.getPoints()).toHaveLength(0);
+  });
+
+  it("should end an open waypoint edit", () => {
+    applyYmlConfig(FULL_YML_CONFIG);
+    const [ueId] = [...userEquipmentManager.getAll().keys()];
+    useViewerStore.setState({
+      waypointEditingId: ueId,
+      waypointEditingPoints: [
+        { lat: 0, lon: 0, terrainHeight: 0, offsetHeight: 1.5 },
+      ],
+    });
+
+    clearAllEntities();
+
+    expect(useViewerStore.getState().waypointEditingId).toBeNull();
+    expect(useViewerStore.getState().waypointEditingPoints).toEqual([]);
   });
 
   it("should clear ymlTimeData from the store", () => {
@@ -1117,6 +1128,35 @@ describe("clearAllEntities", () => {
   });
 });
 
+describe("applyAndLoadSimulation", () => {
+  it("loads fresh results and dispatches the completion event", async () => {
+    const setDatabase = vi.spyOn(s3Client, "setCurrentDatabase");
+    const isReady = vi.spyOn(databaseManager, "isReady").mockReturnValue(true);
+    const clearAll = vi
+      .spyOn(databaseManager, "clearAll")
+      .mockImplementation(() => {});
+    const loadAll = vi
+      .spyOn(databaseManager, "loadAll")
+      .mockResolvedValue(undefined);
+    const eventListener = vi.fn();
+    window.addEventListener(SIMULATION_LOADED_EVENT, eventListener);
+
+    await applyAndLoadSimulation("sim-123");
+
+    expect(setDatabase).toHaveBeenCalledWith("sim-123");
+    expect(clearAll.mock.invocationCallOrder[0]).toBeLessThan(
+      loadAll.mock.invocationCallOrder[0],
+    );
+    expect(eventListener).toHaveBeenCalledTimes(1);
+
+    window.removeEventListener(SIMULATION_LOADED_EVENT, eventListener);
+    setDatabase.mockRestore();
+    isReady.mockRestore();
+    clearAll.mockRestore();
+    loadAll.mockRestore();
+  });
+});
+
 // ============================================================================
 // serializeToYml – round-trip and preservation
 // ============================================================================
@@ -1124,7 +1164,6 @@ describe("clearAllEntities", () => {
 describe("serializeToYml", () => {
   beforeEach(() => {
     radioUnitManager.clear();
-    distributedUnitManager.clear();
     userEquipmentManager.clear();
     panelManager.clear();
     scattererManager.clear();
@@ -1142,10 +1181,6 @@ describe("serializeToYml", () => {
     const yaml = serializeToYml();
     const parsed = jsYaml.load(yaml) as any;
 
-    // DUs — unchanged imported coordinates preserve their client/YAML shape.
-    expect(parsed.sim.DUs.add).toHaveLength(1);
-    expect(parsed.sim.DUs.add[0].id).toBe(1);
-    expect(parsed.sim.DUs.add[0].pos).toEqual({ x: 0, y: 0, z: 100 });
     expect(yaml).not.toMatch(/^\s+# alt:/m);
 
     // Panels
@@ -1159,6 +1194,10 @@ describe("serializeToYml", () => {
     expect(parsed.sim.RUs.add[0].pos).toHaveProperty("lat");
     expect(parsed.sim.RUs.add[0].pos).toHaveProperty("lon");
     expect(parsed.sim.RUs.add[0].pos).not.toHaveProperty("alt");
+    expect(parsed.sim.RUs.update[0].attributes).toMatchObject({
+      aerial_gnb_fft_size: 256,
+      aerial_gnb_subcarrier_spacing: 60,
+    });
 
     // UEs
     expect(parsed.sim.UEs.add).toHaveLength(2);
@@ -1187,18 +1226,49 @@ describe("serializeToYml", () => {
     expect(parsed.gis.scene.scene_url).toBe("/opt/nvidia/map.usd");
   });
 
+  it("should preserve db S3 provider and endpoint unchanged", () => {
+    const ymlWithS3 = `
+db:
+  s3_config:
+    bucket: aerial-data
+    endpoint_url: http://local-s3:9000
+    provider: s3compatible
+  parquet_export:
+    s3_configs:
+    - bucket: aerial-data
+      endpoint_url: http://local-s3:9000
+      provider: s3compatible
+sim:
+  RUs:
+    add:
+    - id: 1
+      pos:
+        lat: 35
+        lon: 139
+`;
+    localStorage.setItem("yml-editor-content", ymlWithS3);
+    applyYmlConfig(ymlWithS3);
+
+    const parsed = jsYaml.load(serializeToYml()) as any;
+
+    expect(parsed.db.s3_config.provider).toBe("s3compatible");
+    expect(parsed.db.s3_config.endpoint_url).toBe("http://local-s3:9000");
+    expect(parsed.db.parquet_export.s3_configs[0].provider).toBe(
+      "s3compatible",
+    );
+  });
+
   it("should preserve unknown sim section keys", () => {
     const ymlWithMaterials = `
 sim:
   Materials:
     concrete: 0.5
-  DUs:
+  RUs:
     add:
     - id: 1
       pos:
-        x: 0
-        y: 0
-        z: 50
+        lat: 35
+        lon: 139
 `;
     localStorage.setItem("yml-editor-content", ymlWithMaterials);
     applyYmlConfig(ymlWithMaterials);
@@ -1209,9 +1279,7 @@ sim:
     // Materials (unknown key) should be preserved
     expect(parsed.sim.Materials).toBeDefined();
     expect(parsed.sim.Materials.concrete).toBe(0.5);
-
-    // DU should also be present
-    expect(parsed.sim.DUs.add).toHaveLength(1);
+    expect(parsed.sim.RUs.add).toHaveLength(1);
   });
 
   it("preserves panel_file in Panel add entries", () => {
@@ -1232,27 +1300,9 @@ sim:
     );
   });
 
-  it("preserves the client YAML dialect while adding new DUs/RUs", () => {
+  it("preserves the client YAML dialect while adding new RUs", () => {
     const clientYml = `
 sim:
-  DUs:
-    add:
-    - id: 1
-      position:
-        pos:
-          x: 0.0
-          y: 0.0
-          z: 100.0
-    default: assets/du.json
-    update:
-    - attributes:
-        aerial_du_fft_size: 4096
-        aerial_du_max_channel_bandwidth: 100.0
-        aerial_du_num_antennas: 4
-        aerial_du_reference_freq: 3600.0
-        aerial_du_subcarrier_spacing: 30.0
-      ids:
-      - 1
   Panels:
     add:
     - id: 1
@@ -1282,8 +1332,8 @@ sim:
     update:
     - attributes:
         aerial_gnb_carrier_freq: 3600.0
-        aerial_gnb_du_id: 1
-        aerial_gnb_du_manual_assign: true
+        aerial_gnb_fft_size: 4096
+        aerial_gnb_subcarrier_spacing: 30.0
         aerial_gnb_height: 10.0
         aerial_gnb_mech_azimuth: 0.0
         aerial_gnb_mech_tilt: 0.0
@@ -1300,7 +1350,7 @@ sim:
         sim_batches: 5
         sim_duration: 0.0
         sim_em_rays: 500
-        sim_is_full: false
+        sim_simulation_mode: 0
         sim_num_procedural_ues: 20
         sim_samples_per_slot: 1
         sim_seed: 10
@@ -1313,18 +1363,6 @@ sim:
     applyYmlConfig(clientYml);
 
     const Cesium = require("cesium");
-    distributedUnitManager.add({
-      id: 2,
-      position: {
-        cartographic: Cesium.Cartographic.fromDegrees(139.7467, 35.6598, 0),
-        terrainHeight: 0,
-      },
-      referenceFreq: 3600,
-      subcarrierSpacing: 30000,
-      fftSize: 4096,
-      numAntennas: 4,
-      maxChannelBandwidth: 100,
-    });
     radioUnitManager.add({
       id: 2,
       position: {
@@ -1333,9 +1371,9 @@ sim:
       },
       orientation: new Cesium.HeadingPitchRoll(0, 0, 0),
       cellId: 2,
-      duId: 1,
-      duManualAssign: true,
       enableRays: true,
+      fftSize: 256,
+      subcarrierSpacingKHz: 60,
       height: 2.5,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -1347,21 +1385,6 @@ sim:
     const yaml = serializeToYml();
     const parsed = jsYaml.load(yaml) as any;
 
-    expect(parsed.sim.DUs.default).toBe("assets/du.json");
-    expect(parsed.sim.DUs.add[0].position.pos).toEqual({
-      x: 0,
-      y: 0,
-      z: 100,
-    });
-    expect(parsed.sim.DUs.add[1].position.pos).toHaveProperty("lat");
-    expect(parsed.sim.DUs.add[1].position.pos).toHaveProperty("lon");
-    expect(
-      parsed.sim.DUs.update[0].attributes.aerial_du_subcarrier_spacing,
-    ).toBe(30);
-    expect(
-      parsed.sim.DUs.update[1].attributes.aerial_du_subcarrier_spacing,
-    ).toBe(30);
-
     const panelAttrs = parsed.sim.Panels.update[0].attributes;
     expect(panelAttrs.antenna_spacing_horz_mm).toBeCloseTo(41.63784138888889);
     expect(panelAttrs.antenna_roll_angle_first_polz_degree).toBe(-45);
@@ -1371,6 +1394,14 @@ sim:
 
     expect(parsed.sim.RUs.add[0].position.pos.lat).toBe(35.65954604510278);
     expect(parsed.sim.RUs.add[1].position.pos).toHaveProperty("lat");
+    expect(parsed.sim.RUs.update[0].attributes).toMatchObject({
+      aerial_gnb_fft_size: 4096,
+      aerial_gnb_subcarrier_spacing: 30,
+    });
+    expect(parsed.sim.RUs.update[1].attributes).toMatchObject({
+      aerial_gnb_fft_size: 256,
+      aerial_gnb_subcarrier_spacing: 60,
+    });
     expect(parsed.sim.RUs.update[0].attributes).not.toHaveProperty(
       "aerial_gnb_enable_rays",
     );
@@ -1380,7 +1411,11 @@ sim:
 
     const scenarioAttrs = parsed.sim.Scenario.update[0].attributes;
     expect(scenarioAttrs.sim_em_rays).toBe(500);
-    expect(scenarioAttrs.sim_samples_per_slot).toBe(1);
+    expect(scenarioAttrs.sim_duration).toBeGreaterThan(0);
+    expect(scenarioAttrs.sim_interval).toBeGreaterThan(0);
+    expect(scenarioAttrs).not.toHaveProperty("sim_slots_per_batch");
+    expect(scenarioAttrs).not.toHaveProperty("sim_samples_per_slot");
+    expect(scenarioAttrs.sim_batches).toBe(5);
     expect(scenarioAttrs.sim_ue_panel_type).toBe(1);
     expect(scenarioAttrs).not.toHaveProperty("sim_ue_min_speed");
     expect(parsed.sim.Scenario.update[0]).not.toHaveProperty("ids");
@@ -1394,7 +1429,6 @@ sim:
     applyYmlConfig(FULL_YML_CONFIG);
 
     // Clear all entities (directly, not through clearAllEntities to avoid guard)
-    distributedUnitManager.clear();
     panelManager.clear();
     radioUnitManager.clear();
     userEquipmentManager.clear();
@@ -1402,7 +1436,6 @@ sim:
     const yaml = serializeToYml();
     const parsed = jsYaml.load(yaml) as any;
 
-    expect(parsed.sim.DUs).toBeUndefined();
     expect(parsed.sim.Panels).toBeUndefined();
     expect(parsed.sim.RUs).toBeUndefined();
     expect(parsed.sim.UEs).toBeUndefined();
@@ -1425,9 +1458,9 @@ sim:
       },
       orientation: {} as any,
       cellId: 20,
-      duId: -1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 1024,
+      subcarrierSpacingKHz: 120,
       height: 15,
       mechAzimuth: 45,
       mechTilt: 5,
@@ -1443,6 +1476,13 @@ sim:
     const ids = parsed.sim.RUs.add.map((ru: any) => ru.id);
     expect(ids).toContain(10);
     expect(ids).toContain(20);
+    const newRuUpdate = parsed.sim.RUs.update.find((update: any) =>
+      update.ids.includes(20),
+    );
+    expect(newRuUpdate.attributes).toMatchObject({
+      aerial_gnb_fft_size: 1024,
+      aerial_gnb_subcarrier_spacing: 120,
+    });
   });
 
   it("should serialize spawn zone when points exist", () => {
@@ -1476,7 +1516,6 @@ sim:
     const yaml = serializeToYml();
 
     // Clear managers then re-apply the serialized YAML
-    distributedUnitManager.clear();
     panelManager.clear();
     radioUnitManager.clear();
     userEquipmentManager.clear();
@@ -1484,7 +1523,6 @@ sim:
     const result = applyYmlConfig(yaml);
 
     // Should recreate the same entities
-    expect(result.distributedUnits).toBe(1);
     expect(result.panels).toBe(2);
     expect(result.radioUnits).toBe(2);
     expect(result.userEquipments).toBe(2);
@@ -1512,10 +1550,10 @@ sim:
     update:
       - attributes:
           aerial_gnb_carrier_freq: 3600.0
+          aerial_gnb_fft_size: 4096
+          aerial_gnb_subcarrier_spacing: 30
           aerial_gnb_panel_type: 2
           aerial_gnb_radiated_power: 43.0
-          aerial_gnb_du_manual_assign: true
-          aerial_gnb_du_id: 1
         ids:
           - 1
 `;
@@ -1524,12 +1562,16 @@ sim:
 
     const ru = radioUnitManager.getAll().get(1)!;
     expect(ru.carrierFreqMHz).toBe(3600.0);
+    expect(ru.fftSize).toBe(4096);
+    expect(ru.subcarrierSpacingKHz).toBe(30);
     expect(ru.radiatedPower).toBe(43.0);
     expect(normalizeRuPanelTypeKey(ru.panelType)).toBe("panel_02");
 
     let parsed = jsYaml.load(serializeToYml()) as any;
     let attrs = parsed.sim.RUs.update[0].attributes;
     expect(attrs.aerial_gnb_carrier_freq).toBe(3600);
+    expect(attrs.aerial_gnb_fft_size).toBe(4096);
+    expect(attrs.aerial_gnb_subcarrier_spacing).toBe(30);
     expect(attrs.aerial_gnb_panel_type).toBe(2);
     expect(attrs.aerial_gnb_radiated_power).toBe(43);
 
@@ -1583,44 +1625,32 @@ sim:
   it("should handle empty localStorage gracefully", () => {
     // No localStorage content, but managers have data from a direct add
     const Cesium = require("cesium");
-    distributedUnitManager.add({
+    radioUnitManager.add({
       id: 1,
       position: {
         cartographic: new Cesium.Cartographic(0, 0, 0),
         terrainHeight: 0,
       },
-      referenceFreq: 3600,
-      subcarrierSpacing: 30000,
+      orientation: new Cesium.HeadingPitchRoll(0, 0, 0),
+      cellId: 1,
+      enableRays: true,
       fftSize: 4096,
-      numAntennas: 4,
-      maxChannelBandwidth: 100,
+      subcarrierSpacingKHz: 30,
+      height: 2.5,
+      mechAzimuth: 0,
+      mechTilt: 0,
+      panelType: "panel_01",
+      radiatedPower: 43,
     });
 
     const yaml = serializeToYml();
     const parsed = jsYaml.load(yaml) as any;
 
-    expect(parsed.sim.DUs.add).toHaveLength(1);
-  });
-
-  it("should serialize DU update attributes from the reverse map", () => {
-    localStorage.setItem("yml-editor-content", FULL_YML_CONFIG);
-    applyYmlConfig(FULL_YML_CONFIG);
-
-    const yaml = serializeToYml();
-    const parsed = jsYaml.load(yaml) as any;
-
-    // DU update should contain the mapped attributes
-    if (parsed.sim.DUs.update) {
-      const duUpdate = parsed.sim.DUs.update[0];
-      expect(duUpdate.ids).toContain(1);
-      expect(duUpdate.attributes.aerial_du_reference_freq).toBe(3660);
-      // Check that the reverse map produces YML-style keys
-      const attrKeys = Object.keys(duUpdate.attributes);
-      // e.g. numAntennas → aerial_du_num_antennas
-      for (const key of attrKeys) {
-        expect(key).toMatch(/^aerial_du_|^[a-z_]+$/);
-      }
-    }
+    expect(parsed.sim.RUs.add).toHaveLength(1);
+    expect(parsed.sim.RUs.update[0].attributes).toMatchObject({
+      aerial_gnb_fft_size: 4096,
+      aerial_gnb_subcarrier_spacing: 30,
+    });
   });
 
   it("should serialize UE waypoints in client format (nested pos, per-waypoint fields)", () => {
@@ -1669,45 +1699,105 @@ sim:
     expect(ue1.waypoints[1].pos.alt).toBe(0);
   });
 
-  it("should serialize scenario params with sim_is_full boolean", () => {
-    const ymlSlots = `
+  it("should serialize a fresh default Duration timeline", () => {
+    useViewerStore.getState().updateScenarioParams({
+      simulationMode: "Duration",
+      duration: 1.0,
+      interval: 1.0,
+    });
+
+    const yaml = serializeToYml();
+    const parsed = jsYaml.load(yaml) as any;
+    const scenarioAttrs = parsed.sim.Scenario.update[0].attributes;
+
+    expect(scenarioAttrs.sim_simulation_mode).toBe(0);
+    expect(scenarioAttrs.sim_duration).toBeGreaterThan(0);
+    expect(scenarioAttrs.sim_interval).toBeGreaterThan(0);
+    expect(scenarioAttrs).not.toHaveProperty("sim_slots_per_batch");
+    expect(scenarioAttrs).not.toHaveProperty("sim_samples_per_slot");
+    expect(scenarioAttrs.sim_batches).toBe(1);
+    expect(scenarioAttrs).not.toHaveProperty("sim_is_full");
+  });
+
+  it("should transition from Duration to a complete Slots timeline", () => {
+    const ymlDuration = `
 sim:
   Scenario:
     update:
     - attributes:
+        sim_simulation_mode: 0
         sim_is_full: true
-        sim_slots_per_batch: 2
-        sim_batches: 3
+        sim_duration: 2.0
+        sim_interval: 0.5
 `;
-    localStorage.setItem("yml-editor-content", ymlSlots);
-    applyYmlConfig(ymlSlots);
+    localStorage.setItem("yml-editor-content", ymlDuration);
+    applyYmlConfig(ymlDuration);
+    useViewerStore.getState().updateScenarioParams({
+      simulationMode: "Slots",
+      slotsPerBatch: 2,
+      samplesPerSlot: 14,
+      batches: 3,
+    });
 
     const yaml = serializeToYml();
     const parsed = jsYaml.load(yaml) as any;
 
     const scenarioAttrs = parsed.sim.Scenario.update[0].attributes;
-    expect(scenarioAttrs.sim_is_full).toBe(true);
-    expect(scenarioAttrs.sim_slots_per_batch).toBe(2);
-    expect(scenarioAttrs.sim_batches).toBe(3);
+    expect(scenarioAttrs.sim_simulation_mode).toBe(1);
+    expect(scenarioAttrs).not.toHaveProperty("sim_is_full");
+    expect(scenarioAttrs.sim_slots_per_batch).toBeGreaterThan(0);
+    expect(scenarioAttrs.sim_samples_per_slot).toBe(14);
+    expect(scenarioAttrs.sim_batches).toBeGreaterThan(0);
+    expect(scenarioAttrs).not.toHaveProperty("sim_duration");
+    expect(scenarioAttrs).not.toHaveProperty("sim_interval");
   });
 
-  it("should serialize scenario params with sim_is_full = false for Duration mode", () => {
-    const ymlDur = `
+  it("should normalize an unsupported samples-per-slot value", () => {
+    useViewerStore.getState().updateScenarioParams({
+      simulationMode: "Slots",
+      slotsPerBatch: 2,
+      samplesPerSlot: 13,
+      batches: 1,
+    });
+
+    const yaml = serializeToYml();
+    const parsed = jsYaml.load(yaml) as any;
+    const scenarioAttrs = parsed.sim.Scenario.update[0].attributes;
+
+    expect(scenarioAttrs.sim_simulation_mode).toBe(1);
+    expect(scenarioAttrs.sim_samples_per_slot).toBe(1);
+  });
+
+  it("should transition from Slots to a complete Duration timeline", () => {
+    const ymlSlots = `
 sim:
   Scenario:
     update:
     - attributes:
-        sim_is_full: false
-        sim_duration: 1.0
-        sim_interval: 0.5
+        sim_simulation_mode: 1
+        sim_slots_per_batch: 2
+        sim_samples_per_slot: 1
+        sim_batches: 3
 `;
-    localStorage.setItem("yml-editor-content", ymlDur);
-    applyYmlConfig(ymlDur);
+    localStorage.setItem("yml-editor-content", ymlSlots);
+    applyYmlConfig(ymlSlots);
+    useViewerStore.getState().updateScenarioParams({
+      simulationMode: "Duration",
+      duration: 2.0,
+      interval: 0.5,
+    });
 
     const yaml = serializeToYml();
     const parsed = jsYaml.load(yaml) as any;
 
-    expect(parsed.sim.Scenario.update[0].attributes.sim_is_full).toBe(false);
+    const scenarioAttrs = parsed.sim.Scenario.update[0].attributes;
+    expect(scenarioAttrs.sim_simulation_mode).toBe(0);
+    expect(scenarioAttrs.sim_duration).toBeGreaterThan(0);
+    expect(scenarioAttrs.sim_interval).toBeGreaterThan(0);
+    expect(scenarioAttrs).not.toHaveProperty("sim_slots_per_batch");
+    expect(scenarioAttrs).not.toHaveProperty("sim_samples_per_slot");
+    expect(scenarioAttrs.sim_batches).toBe(3);
+    expect(scenarioAttrs).not.toHaveProperty("sim_is_full");
   });
 });
 
@@ -1731,7 +1821,6 @@ describe("Bidirectional sync", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     radioUnitManager.clear();
-    distributedUnitManager.clear();
     userEquipmentManager.clear();
     panelManager.clear();
     scattererManager.clear();
@@ -1763,9 +1852,9 @@ describe("Bidirectional sync", () => {
       },
       orientation: {} as any,
       cellId: 99,
-      duId: -1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 4096,
+      subcarrierSpacingKHz: 30,
       height: 2.5,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -1804,6 +1893,30 @@ describe("Bidirectional sync", () => {
     expect(contentAfter).toBe(contentRight);
   });
 
+  it("suppresses intermediate writes and syncs RU waveform changes on resume", () => {
+    localStorage.setItem("yml-editor-content", MINIMAL_YML_CONFIG);
+    applyYmlConfig(MINIMAL_YML_CONFIG);
+    initEntitySync();
+    const contentBefore = localStorage.getItem("yml-editor-content");
+
+    suppressSync();
+    radioUnitManager.update(10, {
+      fftSize: 256,
+      subcarrierSpacingKHz: 60,
+    });
+    vi.advanceTimersByTime(400);
+    expect(localStorage.getItem("yml-editor-content")).toBe(contentBefore);
+
+    resumeSync();
+    const parsed = jsYaml.load(
+      localStorage.getItem("yml-editor-content")!,
+    ) as any;
+    expect(parsed.sim.RUs.update[0].attributes).toMatchObject({
+      aerial_gnb_fft_size: 256,
+      aerial_gnb_subcarrier_spacing: 60,
+    });
+  });
+
   it("should dispatch YML_STORAGE_UPDATED_EVENT after sync", () => {
     localStorage.setItem("yml-editor-content", MINIMAL_YML_CONFIG);
     applyYmlConfig(MINIMAL_YML_CONFIG);
@@ -1822,9 +1935,9 @@ describe("Bidirectional sync", () => {
       },
       orientation: {} as any,
       cellId: 77,
-      duId: -1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 4096,
+      subcarrierSpacingKHz: 30,
       height: 2.5,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -1855,9 +1968,9 @@ describe("Bidirectional sync", () => {
       },
       orientation: {} as any,
       cellId: 1,
-      duId: -1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 4096,
+      subcarrierSpacingKHz: 30,
       height: 2.5,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -1885,9 +1998,9 @@ describe("Bidirectional sync", () => {
       },
       orientation: {} as any,
       cellId: id,
-      duId: -1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 4096,
+      subcarrierSpacingKHz: 30,
       height: 2.5,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -1914,5 +2027,524 @@ describe("Bidirectional sync", () => {
     expect(ruIds).toContain(20);
     expect(ruIds).toContain(30);
     expect(ruIds).toContain(40);
+  });
+});
+
+// ============================================================================
+// Terrain height resolution for lat/lon positions (applyYmlContent)
+// ============================================================================
+
+describe("terrain height resolution", () => {
+  const TERRAIN_YML = `
+sim:
+  RUs:
+    add:
+    - id: 1
+      pos: { lat: 35.66, lon: 139.74 }
+    - id: 2
+      pos: { x: 10, y: 20, z: 30 }
+  UEs:
+    add:
+    - id: 1
+      waypoints:
+      - lat: 35.661
+        lon: 139.743
+        alt: 2
+`;
+
+  beforeEach(() => {
+    radioUnitManager.clear();
+    userEquipmentManager.clear();
+    panelManager.clear();
+    scattererManager.clear();
+    raypathManager.clear();
+    spawnZoneManager.clear();
+    useViewerStore.setState({ cesiumViewer: null, vizBaseUrl: null });
+  });
+
+  afterEach(() => {
+    useViewerStore.setState({ cesiumViewer: null, vizBaseUrl: null });
+  });
+
+  it("fills terrainHeight for lat/lon positions from the terrain provider", async () => {
+    useViewerStore.setState({ vizBaseUrl: "http://x/viz/" });
+    vi.mocked(Cesium.sampleTerrainMostDetailed).mockImplementationOnce(
+      async (_provider: any, positions: any[]) => {
+        positions.forEach((p) => (p.height = 36.5));
+        return positions;
+      },
+    );
+
+    await applyYmlContent(TERRAIN_YML);
+
+    await vi.waitFor(() => {
+      expect(
+        userEquipmentManager.getAll().get(1)!.waypoints[0].position
+          .terrainHeight,
+      ).toBe(36.5);
+    });
+
+    const wp = userEquipmentManager.getAll().get(1)!.waypoints[0];
+    // `alt` stays the above-ground offset; only terrainHeight is resolved
+    expect(wp.position.cartographic.height).toBe(2);
+    expect(wp.position.needsTerrainSample).toBe(false);
+    expect(radioUnitManager.getAll().get(1)!.position.terrainHeight).toBe(36.5);
+
+    // Only lat/lon positions are sampled — x/y/z already carries absolute z
+    const sampled = vi.mocked(Cesium.sampleTerrainMostDetailed).mock
+      .calls[0][1];
+    expect(sampled).toHaveLength(2);
+    const projectedRu = radioUnitManager.getAll().get(2)!;
+    expect(projectedRu.position.needsTerrainSample).toBeUndefined();
+    expect(projectedRu.position.terrainHeight).toBe(0);
+  });
+
+  it("keeps terrainHeight at 0 and does not sample when terrain is unavailable", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await applyYmlContent(TERRAIN_YML);
+
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining("No samplable terrain"),
+      );
+    });
+
+    expect(radioUnitManager.getAll().get(1)!.position.terrainHeight).toBe(0);
+    expect(Cesium.sampleTerrainMostDetailed).not.toHaveBeenCalled();
+    // The pass has run, so the height counts as final for the roof pass
+    expect(radioUnitManager.getAll().get(1)!.position.needsTerrainSample).toBe(
+      false,
+    );
+    expect(
+      userEquipmentManager.getAll().get(1)!.waypoints[0].position
+        .needsTerrainSample,
+    ).toBe(false);
+    warn.mockRestore();
+  });
+
+  it("keeps terrainHeight at 0 and clears the flag when terrain sampling throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    useViewerStore.setState({ vizBaseUrl: "http://x/viz/" });
+    vi.mocked(Cesium.sampleTerrainMostDetailed).mockRejectedValueOnce(
+      new Error("boom"),
+    );
+
+    await applyYmlContent(TERRAIN_YML);
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("Terrain sampling failed"),
+      expect.any(Error),
+    );
+    const ru = radioUnitManager.getAll().get(1)!;
+    expect(ru.position.terrainHeight).toBe(0);
+    expect(ru.position.needsTerrainSample).toBe(false);
+    warn.mockRestore();
+  });
+});
+
+describe("sampleGroundHeights", () => {
+  const deg = (d: number) => (d * Math.PI) / 180;
+  const A = { lon: deg(139.742), lat: deg(35.661) };
+  const B = { lon: deg(139.743), lat: deg(35.662) };
+
+  // Ground height derived from the sampled position so order is checkable.
+  const sampleByLon = () =>
+    vi
+      .mocked(Cesium.sampleTerrainMostDetailed)
+      .mockImplementation(async (_provider: any, positions: any[]) => {
+        positions.forEach((p) => (p.height = p.longitude * 1000));
+        return positions;
+      });
+
+  beforeEach(() => {
+    clearGroundHeightCache();
+    useViewerStore.setState({
+      cesiumViewer: null,
+      vizBaseUrl: "http://x/viz/",
+    });
+  });
+
+  afterEach(() => {
+    vi.mocked(Cesium.sampleTerrainMostDetailed).mockImplementation(
+      async (_provider: any, positions: any[]) => positions,
+    );
+    useViewerStore.setState({ cesiumViewer: null, vizBaseUrl: null });
+  });
+
+  it("returns ground heights in input order", async () => {
+    sampleByLon();
+
+    const heights = await sampleGroundHeights([B, A]);
+
+    expect(heights).toEqual([B.lon * 1000, A.lon * 1000]);
+  });
+
+  it("samples duplicate points once, in one batch", async () => {
+    sampleByLon();
+    // Within ~1 cm of A, so it shares A's key.
+    const nearA = { lon: A.lon + 1e-11, lat: A.lat };
+
+    const heights = await sampleGroundHeights([A, B, A, nearA]);
+
+    expect(Cesium.sampleTerrainMostDetailed).toHaveBeenCalledTimes(1);
+    expect(
+      vi.mocked(Cesium.sampleTerrainMostDetailed).mock.calls[0][1],
+    ).toHaveLength(2);
+    expect(heights).toEqual([
+      A.lon * 1000,
+      B.lon * 1000,
+      A.lon * 1000,
+      A.lon * 1000,
+    ]);
+  });
+
+  it("serves a repeated call from the cache", async () => {
+    sampleByLon();
+
+    await sampleGroundHeights([A, B]);
+    const heights = await sampleGroundHeights([B, A]);
+
+    expect(Cesium.sampleTerrainMostDetailed).toHaveBeenCalledTimes(1);
+    expect(heights).toEqual([B.lon * 1000, A.lon * 1000]);
+  });
+
+  it("samples only the points missing from the cache", async () => {
+    sampleByLon();
+
+    await sampleGroundHeights([A]);
+    await sampleGroundHeights([A, B]);
+
+    const calls = vi.mocked(Cesium.sampleTerrainMostDetailed).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][1]).toHaveLength(1);
+    expect(calls[1][1][0].longitude).toBe(B.lon);
+  });
+
+  it("returns undefined without throwing when no terrain is available", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    useViewerStore.setState({ vizBaseUrl: null });
+
+    const heights = await sampleGroundHeights([A, B]);
+
+    expect(heights).toEqual([undefined, undefined]);
+    expect(Cesium.sampleTerrainMostDetailed).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("No samplable terrain"),
+    );
+    warn.mockRestore();
+  });
+
+  it("returns undefined on a sampling error and retries on the next call", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(Cesium.sampleTerrainMostDetailed).mockRejectedValueOnce(
+      new Error("boom"),
+    );
+
+    expect(await sampleGroundHeights([A])).toEqual([undefined]);
+
+    sampleByLon();
+    expect(await sampleGroundHeights([A])).toEqual([A.lon * 1000]);
+    expect(Cesium.sampleTerrainMostDetailed).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
+
+  it("re-samples when the terrain source changes", async () => {
+    sampleByLon();
+
+    await sampleGroundHeights([A]);
+    useViewerStore.setState({ vizBaseUrl: "http://y/viz/" });
+    await sampleGroundHeights([A]);
+
+    expect(Cesium.sampleTerrainMostDetailed).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares an in-flight sample between concurrent calls", async () => {
+    sampleByLon();
+
+    const [first, second] = await Promise.all([
+      sampleGroundHeights([A]),
+      sampleGroundHeights([A]),
+    ]);
+
+    expect(first).toEqual(second);
+    expect(Cesium.sampleTerrainMostDetailed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sampleRuRoofHeights", () => {
+  const ROOF_YML = `
+sim:
+  RUs:
+    add:
+    - id: 1
+      pos: { lat: 35.660, lon: 139.740 }
+    - id: 2
+      pos: { lat: 35.661, lon: 139.741 }
+    - id: 3
+      pos: { lat: 35.662, lon: 139.742 }
+`;
+  const TERRAIN = 36;
+
+  let sampleHeightMostDetailed: ReturnType<typeof vi.fn>;
+  let requestRender: ReturnType<typeof vi.fn>;
+  let viewer: any;
+  let postUpdateListeners: Set<() => void>;
+  let removePostUpdate: ReturnType<typeof vi.fn<() => void>>;
+  let notify: ReturnType<typeof vi.spyOn>;
+  let viewerState: ReturnType<typeof vi.spyOn>;
+
+  const position = (id: number) => radioUnitManager.getAll().get(id)!.position;
+
+  beforeEach(() => {
+    radioUnitManager.clear();
+    userEquipmentManager.clear();
+    panelManager.clear();
+    scattererManager.clear();
+    applyYmlConfig(ROOF_YML);
+    for (const ru of radioUnitManager.getAll().values()) {
+      ru.position.terrainHeight = TERRAIN;
+      ru.position.needsTerrainSample = false;
+    }
+
+    sampleHeightMostDetailed = vi.fn(async (positions: any[]) => positions);
+    requestRender = vi.fn();
+    postUpdateListeners = new Set();
+    removePostUpdate = vi.fn<() => void>();
+    viewer = {
+      entities: { values: [{ id: "ru-entity" }] },
+      scene: {
+        primitives: { length: 0, get: () => undefined },
+        sampleHeightMostDetailed,
+        requestRender,
+        postUpdate: {
+          addEventListener: (listener: () => void) => {
+            postUpdateListeners.add(listener);
+            return () => {
+              removePostUpdate();
+              postUpdateListeners.delete(listener);
+            };
+          },
+        },
+      },
+    };
+    tileManagerMock.tilesets.clear();
+    tileManagerMock.tilesets.set("gis_exterior", { show: true });
+    // The mock viewer is returned by getState only, so layers subscribed to
+    // the store or the manager never render into it.
+    const getState = useViewerStore.getState;
+    viewerState = vi
+      .spyOn(useViewerStore, "getState")
+      .mockImplementation(() => ({ ...getState(), cesiumViewer: viewer }));
+    notify = vi.spyOn(radioUnitManager, "setAll").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    notify.mockRestore();
+    viewerState.mockRestore();
+    tileManagerMock.tilesets.clear();
+  });
+
+  it("flags lat/lon RUs from YAML for roof sampling", () => {
+    expect(position(1).needsRoofSample).toBe(true);
+    expect(position(2).needsRoofSample).toBe(true);
+  });
+
+  it("raises terrainHeight to a roof and keeps terrain otherwise", async () => {
+    sampleHeightMostDetailed.mockImplementationOnce(async (positions: any[]) =>
+      positions.map((p, i) => {
+        const c = p.clone();
+        c.height = [TERRAIN + 39.6, undefined, TERRAIN + 0.5][i];
+        return c;
+      }),
+    );
+
+    await sampleRuRoofHeights();
+
+    expect(position(1).terrainHeight).toBeCloseTo(TERRAIN + 39.6);
+    expect(position(2).terrainHeight).toBe(TERRAIN);
+    expect(position(3).terrainHeight).toBe(TERRAIN);
+    for (const id of [1, 2, 3]) {
+      expect(position(id).needsRoofSample).toBe(false);
+    }
+    expect(requestRender).toHaveBeenCalled();
+    expect(notify).toHaveBeenCalled();
+    expect(removePostUpdate).toHaveBeenCalledTimes(1);
+    expect(postUpdateListeners.size).toBe(0);
+  });
+
+  it("samples at height 0, excluding entities and other tilesets", async () => {
+    const vegetation = { show: true };
+    tileManagerMock.tilesets.set("gis_vegetation", vegetation);
+    position(1).cartographic.height = 5;
+
+    await sampleRuRoofHeights();
+
+    const [cartographics, exclude] = sampleHeightMostDetailed.mock.calls[0];
+    expect(cartographics).toHaveLength(3);
+    expect(cartographics.every((c: any) => c.height === 0)).toBe(true);
+    expect(position(1).cartographic.height).toBe(5);
+    expect(exclude).toContain(viewer.entities.values[0]);
+    expect(exclude).toContain(vegetation);
+    expect(exclude).not.toContain(tileManagerMock.tilesets.get("gis_exterior"));
+  });
+
+  it("leaves positions without the flag untouched", async () => {
+    position(2).needsRoofSample = false;
+    sampleHeightMostDetailed.mockImplementationOnce(async (positions: any[]) =>
+      positions.map((p) => {
+        const c = p.clone();
+        c.height = TERRAIN + 20;
+        return c;
+      }),
+    );
+
+    await sampleRuRoofHeights();
+
+    expect(sampleHeightMostDetailed.mock.calls[0][0]).toHaveLength(2);
+    expect(position(1).terrainHeight).toBe(TERRAIN + 20);
+    expect(position(2).terrainHeight).toBe(TERRAIN);
+    expect(position(3).terrainHeight).toBe(TERRAIN + 20);
+  });
+
+  it("skips RUs whose terrain pass has not run and keeps their flag", async () => {
+    position(2).needsTerrainSample = true;
+    sampleHeightMostDetailed.mockImplementationOnce(async (positions: any[]) =>
+      positions.map((p) => {
+        const c = p.clone();
+        c.height = TERRAIN + 20;
+        return c;
+      }),
+    );
+
+    await sampleRuRoofHeights();
+
+    expect(sampleHeightMostDetailed.mock.calls[0][0]).toHaveLength(2);
+    expect(position(2).terrainHeight).toBe(TERRAIN);
+    expect(position(2).needsRoofSample).toBe(true);
+    expect(position(1).terrainHeight).toBe(TERRAIN + 20);
+  });
+
+  it("mounts RUs on the roof after a terrain pass without terrain", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // applyYmlContent installs the RUs through setAll, so use the real one
+    notify.mockRestore();
+    sampleHeightMostDetailed.mockImplementation(async (positions: any[]) =>
+      positions.map((p, i) => {
+        const c = p.clone();
+        c.height = [39.6, undefined, 0.5][i];
+        return c;
+      }),
+    );
+
+    await applyYmlContent(ROOF_YML);
+
+    await vi.waitFor(() => {
+      expect(position(1).needsRoofSample).toBe(false);
+    });
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("No samplable terrain"),
+    );
+    expect(position(1).terrainHeight).toBeCloseTo(39.6);
+    expect(position(2).terrainHeight).toBe(0);
+    expect(position(3).terrainHeight).toBe(0);
+    warn.mockRestore();
+  });
+
+  it("does nothing without a viewer", async () => {
+    viewer = null;
+
+    await expect(sampleRuRoofHeights()).resolves.toBeUndefined();
+
+    expect(sampleHeightMostDetailed).not.toHaveBeenCalled();
+    expect(position(1).needsRoofSample).toBe(true);
+    expect(position(1).terrainHeight).toBe(TERRAIN);
+  });
+
+  it("does nothing until the buildings tileset is loaded and shown", async () => {
+    tileManagerMock.tilesets.clear();
+    await expect(sampleRuRoofHeights()).resolves.toBeUndefined();
+
+    tileManagerMock.tilesets.set("gis_exterior", { show: false });
+    await expect(sampleRuRoofHeights()).resolves.toBeUndefined();
+
+    expect(sampleHeightMostDetailed).not.toHaveBeenCalled();
+    expect(position(1).needsRoofSample).toBe(true);
+  });
+
+  it("keeps terrain heights and the flag when sampling throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    sampleHeightMostDetailed.mockImplementationOnce(() => {
+      throw new Error("unsupported");
+    });
+
+    await expect(sampleRuRoofHeights()).resolves.toBeUndefined();
+
+    expect(position(1).terrainHeight).toBe(TERRAIN);
+    expect(position(1).needsRoofSample).toBe(true);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("Roof sampling failed"),
+      expect.any(Error),
+    );
+    expect(postUpdateListeners.size).toBe(0);
+    warn.mockRestore();
+  });
+
+  it("requests a render on every tick while the sample is pending", async () => {
+    let resolveSample!: (v: any[]) => void;
+    sampleHeightMostDetailed.mockImplementationOnce(
+      (positions: any[]) =>
+        new Promise((resolve) => {
+          resolveSample = () => resolve(positions);
+        }),
+    );
+
+    const run = sampleRuRoofHeights();
+    expect(postUpdateListeners.size).toBe(1);
+    requestRender.mockClear();
+    for (const listener of postUpdateListeners) listener();
+    for (const listener of postUpdateListeners) listener();
+    expect(requestRender).toHaveBeenCalledTimes(2);
+
+    resolveSample([]);
+    await run;
+    expect(postUpdateListeners.size).toBe(0);
+  });
+
+  it("gives up after the timeout, keeping terrain heights and flags", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      sampleHeightMostDetailed.mockImplementationOnce(
+        () => new Promise(() => {}),
+      );
+
+      const run = sampleRuRoofHeights();
+      expect(postUpdateListeners.size).toBe(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await run;
+
+      expect(postUpdateListeners.size).toBe(0);
+      expect(position(1).terrainHeight).toBe(TERRAIN);
+      expect(position(1).needsRoofSample).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("timed out"));
+    } finally {
+      warn.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("runs when the buildings tileset finishes loading", async () => {
+    expect(tileManagerMock.listeners).toHaveLength(1);
+
+    tileManagerMock.listeners[0]("gis_vegetation");
+    expect(sampleHeightMostDetailed).not.toHaveBeenCalled();
+
+    tileManagerMock.listeners[0]("gis_exterior");
+    await vi.waitFor(() => {
+      expect(position(1).needsRoofSample).toBe(false);
+    });
+    expect(sampleHeightMostDetailed).toHaveBeenCalledTimes(1);
   });
 });

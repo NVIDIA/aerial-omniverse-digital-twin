@@ -15,6 +15,8 @@ import * as Cesium from "cesium";
 export interface Position {
   cartographic: Cesium.Cartographic; // position in cartographic coordinates
   terrainHeight: number; // terrain height (meters)
+  needsTerrainSample?: boolean; // lat/lon-sourced; the terrain pass has not run yet
+  needsRoofSample?: boolean; // YAML RU; not yet checked for a building roof below
 }
 
 /**
@@ -50,9 +52,9 @@ export interface RadioUnit {
   position: Position;
   orientation: Cesium.HeadingPitchRoll;
   cellId: number; // aerial:gnb:cell_id (0-10000)
-  duId: number; // aerial:gnb:du_id
-  duManualAssign: boolean; // aerial:gnb:du_manual_assign
-  enableRays: boolean; // aerial:gnb:enable_rays
+  enableRays: boolean; // Viewer-only ray visibility setting
+  fftSize: number; // aerial_gnb_fft_size
+  subcarrierSpacingKHz: number; // aerial_gnb_subcarrier_spacing (kHz)
   height: number; // aerial:gnb:height (meters, 0.5-100.0)
   mechAzimuth: number; // aerial:gnb:mech_azimuth (degrees, 0-360)
   mechTilt: number; // aerial:gnb:mech_tilt (degrees, 0-360)
@@ -97,19 +99,6 @@ export interface Raypath {
   ue_id: number;
   points: number[][]; // Array of [x, y, z] in cm
   power_dB: number;
-}
-
-/**
- * Distributed Unit (DU)
- */
-export interface DistributedUnit {
-  id: number;
-  position: Position;
-  referenceFreq: number; // Reference frequency in Hz
-  subcarrierSpacing: number; // Subcarrier spacing in Hz
-  fftSize: number; // FFT size
-  numAntennas: number; // Number of antennas (1-64)
-  maxChannelBandwidth: number; // Maximum channel bandwidth in MHz (read-only)
 }
 
 /**

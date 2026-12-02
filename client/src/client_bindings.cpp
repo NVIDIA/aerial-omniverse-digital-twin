@@ -1,8 +1,11 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "client.h"
 #include <cstddef>
+#include <memory>
 #include <pybind11/complex.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -148,7 +151,7 @@ get_dims(const dt_service::MatrixShape &shape) {
 // IpcMemHandle kept for backward-compatible overloads (raw gpu_ptr access)
 class IpcMemHandle {
 public:
-  IpcMemHandle(const std::string &handle_str) : ptr_(nullptr) {
+  explicit IpcMemHandle(const std::string &handle_str) : ptr_(nullptr) {
     cudaIpcMemHandle_t handle;
     memcpy(&handle, handle_str.data(), sizeof(cudaIpcMemHandle_t));
     cudaError_t err =
@@ -215,7 +218,76 @@ inline py::object buffer_to_numpy(const ScopedBuffer &buf,
   }
 }
 
-PYBIND11_MODULE(dt_client, m) {
+// Shape and element offset of one (time-step, RU) slice of a CIR buffer.
+inline std::pair<const dt_service::MatrixShape *, int64_t>
+cir_slice_info(DigitalTwinClient::CIRBatchAllocation &allocation, int ts_pos,
+               int ru_pos, const std::string &data_type) {
+  if (data_type == "values") {
+    return {&allocation.values_shapes_per_ts[ts_pos][ru_pos],
+            allocation.values_time_step_offsets[ts_pos] +
+                allocation.values_ru_offsets_per_ts[ts_pos][ru_pos]};
+  } else if (data_type == "delays") {
+    return {&allocation.delays_shapes_per_ts[ts_pos][ru_pos],
+            allocation.delays_time_step_offsets[ts_pos] +
+                allocation.delays_ru_offsets_per_ts[ts_pos][ru_pos]};
+  } else if (data_type == "angles_of_departure") {
+    allocation.RequireCIRAngles();
+    return {
+        &allocation.angles_of_departure_shapes_per_ts[ts_pos][ru_pos],
+        allocation.angles_of_departure_time_step_offsets[ts_pos] +
+            allocation.angles_of_departure_ru_offsets_per_ts[ts_pos][ru_pos]};
+  } else if (data_type == "angles_of_arrival") {
+    allocation.RequireCIRAngles();
+    return {&allocation.angles_of_arrival_shapes_per_ts[ts_pos][ru_pos],
+            allocation.angles_of_arrival_time_step_offsets[ts_pos] +
+                allocation.angles_of_arrival_ru_offsets_per_ts[ts_pos][ru_pos]};
+  }
+  throw std::runtime_error("Unsupported CIR data_type: " + data_type);
+}
+
+#ifdef HAVE_CUDA
+// Zero-copy GPU view of one CIR tensor slice, exposed via the CUDA Array
+// Interface so any GPU framework (CuPy, Numba, PyTorch, ...) can wrap the
+// device buffer without a copy; aodt_client itself depends on none of them.
+// The view is valid until deallocate_cirs_memory() releases the allocation.
+class GpuBufferView {
+public:
+  GpuBufferView(py::object allocation, std::uintptr_t data,
+                std::vector<std::ptrdiff_t> shape, std::string typestr)
+      : allocation_(std::move(allocation)), data_(data),
+        shape_(std::move(shape)), typestr_(std::move(typestr)) {}
+
+  py::tuple shape() const {
+    py::tuple t(shape_.size());
+    for (size_t i = 0; i < shape_.size(); ++i) {
+      t[i] = shape_[i];
+    }
+    return t;
+  }
+
+  std::string typestr() const { return typestr_; }
+
+  py::dict cuda_array_interface() const {
+    py::dict d;
+    d["shape"] = shape();
+    d["typestr"] = typestr_;
+    // read_only=false because common consumers (CuPy) reject read-only
+    // interfaces; the memory is server-owned — do not write through views.
+    d["data"] = py::make_tuple(data_, false);
+    d["strides"] = py::none(); // C-contiguous
+    d["version"] = 3;
+    return d;
+  }
+
+private:
+  py::object allocation_; // keeps the mapping owner alive while views exist
+  std::uintptr_t data_;
+  std::vector<std::ptrdiff_t> shape_;
+  std::string typestr_;
+};
+#endif // HAVE_CUDA
+
+PYBIND11_MODULE(aodt_client, m) {
   m.doc() = "Digital Twin Client Python Bindings";
   const BaseTaskConfig base_defaults{};
 
@@ -360,7 +432,7 @@ PYBIND11_MODULE(dt_client, m) {
                        const std::optional<bool> &cesium3dtiles_gzip,
                        const std::optional<int> &cesium3dtiles_chunk_size,
                        bool cesium3dtiles_veg_instanced, bool rough,
-                       bool disable_interiors,
+                       bool disable_interiors, bool disable_mobility,
                        const std::optional<double> &terrain_clip_margin,
                        const std::optional<TerraformConfig> &terraform_config) {
              OSMTask t;
@@ -380,6 +452,7 @@ PYBIND11_MODULE(dt_client, m) {
              t.cesium3dtiles_veg_instanced = cesium3dtiles_veg_instanced;
              t.rough = rough;
              t.disable_interiors = disable_interiors;
+             t.disable_mobility = disable_mobility;
              t.terrain_clip_margin = terrain_clip_margin;
              t.terraform_config = terraform_config;
              return t;
@@ -399,6 +472,7 @@ PYBIND11_MODULE(dt_client, m) {
                base_defaults.cesium3dtiles_veg_instanced,
            py::arg("rough") = base_defaults.rough,
            py::arg("disable_interiors") = base_defaults.disable_interiors,
+           py::arg("disable_mobility") = base_defaults.disable_mobility,
            py::arg("terrain_clip_margin") = py::none(),
            py::arg("terraform_config") = py::none())
       .def_readwrite("output_folder_key", &OSMTask::output_folder_key,
@@ -408,10 +482,10 @@ PYBIND11_MODULE(dt_client, m) {
                      "Bounding box in degrees as "
                      "(min_lon, min_lat, max_lon, max_lat).")
       .def_readwrite("ground_source", &OSMTask::ground_source,
-                     "Terrain source: 'terrarium' (default) or 'srtm'. None "
-                     "lets asim_gis choose; for GML jobs the input CityGML's "
-                     "TINRelief is used when present, with terrarium as a "
-                     "fallback.")
+                     "Terrain source override: 'terrarium' or 'srtm'; requires "
+                     "include_elevation=True. None (default) lets asim_gis "
+                     "choose: terrarium for OSM jobs; for GML jobs the input "
+                     "CityGML's TINRelief, with terrarium as a fallback.")
       .def_readwrite("vegetation_source", &OSMTask::vegetation_source,
                      "Vegetation source method. Only 'procedural' is "
                      "currently supported via the client; other values are "
@@ -446,6 +520,9 @@ PYBIND11_MODULE(dt_client, m) {
                      "Whether generated output includes elevation data.")
       .def_readwrite("disable_interiors", &OSMTask::disable_interiors,
                      "Skip interior floor-slice generation for buildings.")
+      .def_readwrite("disable_mobility", &OSMTask::disable_mobility,
+                     "Skip mobility-domain mesh generation. Default true; "
+                     "set false to emit /World/mobility_domain for AODT sim.")
       .def_readwrite("terrain_clip_margin", &OSMTask::terrain_clip_margin,
                      "Clipping margin in meters beyond the building extent. "
                      "None uses the asim_gis job default (200 m).")
@@ -480,7 +557,7 @@ PYBIND11_MODULE(dt_client, m) {
                        const std::optional<bool> &cesium3dtiles_gzip,
                        const std::optional<int> &cesium3dtiles_chunk_size,
                        bool cesium3dtiles_veg_instanced, bool rough,
-                       bool disable_interiors,
+                       bool disable_interiors, bool disable_mobility,
                        const std::optional<double> &terrain_clip_margin,
                        const std::optional<TerraformConfig> &terraform_config) {
              GMLTask t;
@@ -501,6 +578,7 @@ PYBIND11_MODULE(dt_client, m) {
              t.cesium3dtiles_veg_instanced = cesium3dtiles_veg_instanced;
              t.rough = rough;
              t.disable_interiors = disable_interiors;
+             t.disable_mobility = disable_mobility;
              t.terrain_clip_margin = terrain_clip_margin;
              t.terraform_config = terraform_config;
              return t;
@@ -521,6 +599,7 @@ PYBIND11_MODULE(dt_client, m) {
                base_defaults.cesium3dtiles_veg_instanced,
            py::arg("rough") = base_defaults.rough,
            py::arg("disable_interiors") = base_defaults.disable_interiors,
+           py::arg("disable_mobility") = base_defaults.disable_mobility,
            py::arg("terrain_clip_margin") = py::none(),
            py::arg("terraform_config") = py::none())
       .def_readwrite("output_folder_key", &GMLTask::output_folder_key,
@@ -532,10 +611,10 @@ PYBIND11_MODULE(dt_client, m) {
       .def_readwrite("epsg_out", &GMLTask::epsg_out,
                      "Optional output EPSG code.")
       .def_readwrite("ground_source", &GMLTask::ground_source,
-                     "Terrain source: 'terrarium' (default) or 'srtm'. None "
-                     "lets asim_gis choose; for GML jobs the input CityGML's "
-                     "TINRelief is used when present, with terrarium as a "
-                     "fallback.")
+                     "Terrain source override: 'terrarium' or 'srtm'; requires "
+                     "include_elevation=True. None (default) lets asim_gis "
+                     "choose: terrarium for OSM jobs; for GML jobs the input "
+                     "CityGML's TINRelief, with terrarium as a fallback.")
       .def_readwrite("vegetation_source", &GMLTask::vegetation_source,
                      "Vegetation source method. Only 'procedural' is "
                      "currently supported via the client; other values are "
@@ -570,6 +649,9 @@ PYBIND11_MODULE(dt_client, m) {
                      "Whether generated output includes elevation data.")
       .def_readwrite("disable_interiors", &GMLTask::disable_interiors,
                      "Skip interior floor-slice generation for buildings.")
+      .def_readwrite("disable_mobility", &GMLTask::disable_mobility,
+                     "Skip mobility-domain mesh generation. Default true; "
+                     "set false to emit /World/mobility_domain for AODT sim.")
       .def_readwrite("terrain_clip_margin", &GMLTask::terrain_clip_margin,
                      "Clipping margin in meters beyond the building extent. "
                      "None uses the asim_gis job default (200 m).")
@@ -624,6 +706,21 @@ PYBIND11_MODULE(dt_client, m) {
       .def_readonly("values", &TimeStepIndices::values,
                     "Underlying time-step index values.")
       .def("__len__", &TimeStepIndices::size);
+
+#ifdef HAVE_CUDA
+  // Zero-copy GPU view returned by DigitalTwinClient.gpu_view()
+  py::class_<GpuBufferView>(
+      m, "GpuBufferView",
+      "GPU-resident view of one CIR tensor slice.\n\n"
+      "Exposes __cuda_array_interface__ (version 3), so GPU frameworks wrap "
+      "it\nwithout a copy: cupy.asarray(view), torch.as_tensor(view), ...\n"
+      "Valid until deallocate_cirs_memory() releases the allocation; treat "
+      "the\nmemory as read-only.")
+      .def_property_readonly("__cuda_array_interface__",
+                             &GpuBufferView::cuda_array_interface)
+      .def_property_readonly("shape", &GpuBufferView::shape)
+      .def_property_readonly("typestr", &GpuBufferView::typestr);
+#endif
 
   // CIR Batch Allocation - exposes C++ struct directly to Python
   py::class_<DigitalTwinClient::CIRBatchAllocation>(
@@ -825,6 +922,10 @@ PYBIND11_MODULE(dt_client, m) {
           "total_angles_of_arrival_bytes",
           &DigitalTwinClient::CIRBatchAllocation::total_angles_of_arrival_bytes,
           "Total byte size of the AOA buffer")
+      .def_property_readonly(
+          "validate_angles_allocation",
+          &DigitalTwinClient::CIRBatchAllocation::ValidateAnglesAllocation,
+          "True when this allocation includes CIR angle buffers")
       // Config
       .def_readonly("num_time_steps",
                     &DigitalTwinClient::CIRBatchAllocation::num_time_steps,
@@ -843,6 +944,10 @@ PYBIND11_MODULE(dt_client, m) {
       .def_readonly("allocation_key",
                     &DigitalTwinClient::CIRBatchAllocation::allocation_key,
                     "Server-side allocation key (for pull-based transfer)")
+      .def_readonly("host_resident",
+                    &DigitalTwinClient::CIRBatchAllocation::host_resident,
+                    "True when the server placed the result buffers in "
+                    "host-resident memory (slower to write and to read)")
       .def_readonly("values_fetched",
                     &DigitalTwinClient::CIRBatchAllocation::values_fetched,
                     "Whether the values buffer has been fetched locally")
@@ -937,6 +1042,7 @@ PYBIND11_MODULE(dt_client, m) {
           "get_angles_of_departure_offset",
           [](const DigitalTwinClient::CIRBatchAllocation &self, int slot_idx,
              int ru_idx) {
+            self.RequireCIRAngles();
             auto [ts_pos, ru_pos] = find_positions(self, slot_idx, ru_idx);
             return self.angles_of_departure_ru_offsets_per_ts[ts_pos][ru_pos];
           },
@@ -946,6 +1052,7 @@ PYBIND11_MODULE(dt_client, m) {
           "get_angles_of_arrival_offset",
           [](const DigitalTwinClient::CIRBatchAllocation &self, int slot_idx,
              int ru_idx) {
+            self.RequireCIRAngles();
             auto [ts_pos, ru_pos] = find_positions(self, slot_idx, ru_idx);
             return self.angles_of_arrival_ru_offsets_per_ts[ts_pos][ru_pos];
           },
@@ -975,6 +1082,7 @@ PYBIND11_MODULE(dt_client, m) {
           "get_angles_of_departure_shape",
           [](const DigitalTwinClient::CIRBatchAllocation &self, int slot_idx,
              int ru_idx) {
+            self.RequireCIRAngles();
             auto [ts_pos, ru_pos] = find_positions(self, slot_idx, ru_idx);
             return matrix_shape_to_dict(
                 self.angles_of_departure_shapes_per_ts[ts_pos][ru_pos]);
@@ -985,6 +1093,7 @@ PYBIND11_MODULE(dt_client, m) {
           "get_angles_of_arrival_shape",
           [](const DigitalTwinClient::CIRBatchAllocation &self, int slot_idx,
              int ru_idx) {
+            self.RequireCIRAngles();
             auto [ts_pos, ru_pos] = find_positions(self, slot_idx, ru_idx);
             return matrix_shape_to_dict(
                 self.angles_of_arrival_shapes_per_ts[ts_pos][ru_pos]);
@@ -1022,10 +1131,8 @@ PYBIND11_MODULE(dt_client, m) {
       "`transport_mode`.")
       .def(
           py::init([](const std::string &server_address, bool force) {
-            return new DigitalTwinClient(
-                grpc::CreateChannel(server_address,
-                                    grpc::InsecureChannelCredentials()),
-                force);
+            return std::make_unique<DigitalTwinClient>(
+                CreateDigitalTwinChannel(server_address), force);
           }),
           py::arg("server_address") = "localhost:50051",
           py::arg("force") = false,
@@ -1290,8 +1397,9 @@ PYBIND11_MODULE(dt_client, m) {
       .def(
           "allocate_cirs_memory",
           [](DigitalTwinClient &self, const py::object &ru_indices_obj,
-             const py::object &ue_indices_obj, bool is_full_antenna_pair,
-             const py::object &num_time_steps_obj) {
+             const py::object &ue_indices_obj, bool write_cir_angles,
+             bool is_full_antenna_pair, const py::object &num_time_steps_obj,
+             bool allow_host_resident_results) {
             // Detect input style and convert to per-time-step format
             std::vector<std::vector<int>> ru_indices_per_ts;
             std::vector<std::vector<std::vector<int>>> ue_indices_per_ts;
@@ -1381,8 +1489,8 @@ PYBIND11_MODULE(dt_client, m) {
                 std::make_unique<DigitalTwinClient::CIRBatchAllocation>();
 
             bool success = self.AllocateCIRResultsMemory(
-                ru_indices_per_ts, ue_indices_per_ts, is_full_antenna_pair,
-                *allocation);
+                ru_indices_per_ts, ue_indices_per_ts, write_cir_angles,
+                is_full_antenna_pair, *allocation, allow_host_resident_results);
 
             if (!success) {
               throw std::runtime_error("Failed to allocate CIR results memory");
@@ -1392,17 +1500,27 @@ PYBIND11_MODULE(dt_client, m) {
             // conversion)
             return allocation.release();
           },
-          py::arg("ru_indices"), py::arg("ue_indices_per_ru"),
-          py::arg("is_full_antenna_pair") = false,
+          py::arg("ru_indices"), py::arg("ue_indices_per_ru"), py::kw_only(),
+          py::arg("write_cir_angles"), py::arg("is_full_antenna_pair") = false,
           py::arg("num_time_steps") = py::none(),
+          py::arg("allow_host_resident_results") = false,
           py::return_value_policy::take_ownership,
-          "allocate_cirs_memory(ru_indices, ue_indices_per_ru, "
-          "is_full_antenna_pair: bool = False, num_time_steps = None) -> "
+          "allocate_cirs_memory(ru_indices, ue_indices_per_ru, *, "
+          "write_cir_angles: bool, is_full_antenna_pair: bool = False, "
+          "num_time_steps = None, allow_host_resident_results: bool = False) "
+          "-> "
           "CIRAllocation\n\n"
           "Allocate result buffers for later CIR computation.\n\n"
           "The returned `CIRAllocation` captures the buffer layout and is "
           "reused\n"
           "by `get_cirs()`, `to_numpy()`, and `to_numpy_all_cir()`.\n\n"
+          "`write_cir_angles`, `is_full_antenna_pair`, `num_time_steps` and "
+          "`allow_host_resident_results` are keyword-only. "
+          "`write_cir_angles` is required and selects "
+          "whether AOD/AOA buffers are allocated. There is no default; "
+          "omitting it raises TypeError.\n"
+          "This client and server must be deployed together. An older client "
+          "that omits the field is unsupported.\n\n"
           "Supports two input styles:\n\n"
           "1. Broadcast style\n"
           "   Use this when every time step uses the same RU list and the "
@@ -1425,12 +1543,22 @@ PYBIND11_MODULE(dt_client, m) {
           "per-time-step)\n"
           "    ue_indices_per_ru: UE indices per RU (2D for broadcast, 3D for "
           "per-time-step)\n"
+          "    write_cir_angles (bool): Required, keyword-only. True "
+          "allocates AOD/AOA buffers; False omits them.\n"
           "    is_full_antenna_pair (bool): True for full antenna-pair "
           "outputs,\n"
           "        false for single antenna-pair outputs.\n"
           "    num_time_steps (int, optional): Number of repeated time steps "
           "in broadcast mode, or an optional consistency check in "
-          "per-time-step mode.\n\n"
+          "per-time-step mode.\n"
+          "    allow_host_resident_results (bool): Keyword-only, default "
+          "False. False keeps the result buffers in device memory and the "
+          "call fails when the reservation does not fit; True lets the "
+          "server place them in host-resident memory instead, so the call "
+          "succeeds, and they are slower to write and to read. Honoured only "
+          "by the remote transport with the gRPC sender; ignored on the local "
+          "memory-handle transport and on the UCX sender, and the reply says "
+          "so. Read the outcome from `allocation.host_resident`.\n\n"
           "Raises:\n"
           "    RuntimeError: If the RU and UE index layouts are invalid, "
           "`num_time_steps` is inconsistent, or the server cannot allocate "
@@ -1451,6 +1579,7 @@ PYBIND11_MODULE(dt_client, m) {
           "        [0, 1],                       # ru_indices (1D = same for "
           "all time steps)\n"
           "        [[0, 1, 2], [0, 1, 2]],       # UEs for RU 0, UEs for RU 1\n"
+          "        write_cir_angles=True,\n"
           "        is_full_antenna_pair=False,\n"
           "        num_time_steps=3,              # replicate this layout for "
           "3 time steps\n"
@@ -1468,6 +1597,7 @@ PYBIND11_MODULE(dt_client, m) {
           "RU 1\n"
           "         [[0, 1]],                    # t=1: UEs for RU 0\n"
           "         [[2, 3, 4]]],                # t=2: UEs for RU 1\n"
+          "        write_cir_angles=True,\n"
           "        is_full_antenna_pair=True,\n"
           "    )")
 
@@ -1551,34 +1681,8 @@ PYBIND11_MODULE(dt_client, m) {
              int temporal_idx, int ru_idx, const std::string &data_type) {
             auto [ts_pos, ru_pos] =
                 find_positions(allocation, temporal_idx, ru_idx);
-
-            const dt_service::MatrixShape *shape = nullptr;
-            int64_t offset = 0;
-            if (data_type == "values") {
-              shape = &allocation.values_shapes_per_ts[ts_pos][ru_pos];
-              offset = allocation.values_time_step_offsets[ts_pos] +
-                       allocation.values_ru_offsets_per_ts[ts_pos][ru_pos];
-            } else if (data_type == "delays") {
-              shape = &allocation.delays_shapes_per_ts[ts_pos][ru_pos];
-              offset = allocation.delays_time_step_offsets[ts_pos] +
-                       allocation.delays_ru_offsets_per_ts[ts_pos][ru_pos];
-            } else if (data_type == "angles_of_departure") {
-              shape =
-                  &allocation.angles_of_departure_shapes_per_ts[ts_pos][ru_pos];
-              offset =
-                  allocation.angles_of_departure_time_step_offsets[ts_pos] +
-                  allocation
-                      .angles_of_departure_ru_offsets_per_ts[ts_pos][ru_pos];
-            } else if (data_type == "angles_of_arrival") {
-              shape =
-                  &allocation.angles_of_arrival_shapes_per_ts[ts_pos][ru_pos];
-              offset = allocation.angles_of_arrival_time_step_offsets[ts_pos] +
-                       allocation
-                           .angles_of_arrival_ru_offsets_per_ts[ts_pos][ru_pos];
-            } else {
-              throw std::runtime_error("Unsupported CIR data_type: " +
-                                       data_type);
-            }
+            auto [shape, offset] =
+                cir_slice_info(allocation, ts_pos, ru_pos, data_type);
 
             auto buf = self.FetchBuffer(allocation, data_type, MemoryType::CPU);
             return buffer_to_numpy(buf, offset, *shape);
@@ -1615,6 +1719,83 @@ PYBIND11_MODULE(dt_client, m) {
           "    aoa = client.to_numpy(alloc, 3, 40, "
           "data_type='angles_of_arrival')")
 
+#ifdef HAVE_CUDA
+      // Zero-copy GPU access: same slicing as to_numpy, no host round trip
+      .def(
+          "gpu_view",
+          [](DigitalTwinClient &self, py::object alloc_obj, int temporal_idx,
+             int ru_idx, const std::string &data_type) {
+            auto &allocation =
+                alloc_obj.cast<DigitalTwinClient::CIRBatchAllocation &>();
+            auto [ts_pos, ru_pos] =
+                find_positions(allocation, temporal_idx, ru_idx);
+            auto [shape, offset] =
+                cir_slice_info(allocation, ts_pos, ru_pos, data_type);
+
+            auto buf = self.FetchBuffer(allocation, data_type, MemoryType::GPU);
+            if (!buf.ptr) {
+              throw std::runtime_error(
+                  "FetchBuffer failed: null buffer (data transfer error)");
+            }
+            if (!buf.is_gpu()) {
+              throw std::runtime_error(
+                  "gpu_view unavailable: this buffer was already fetched to "
+                  "CPU memory (call gpu_view before to_numpy, or use "
+                  "to_numpy)");
+            }
+
+            const std::string dtype = shape->dtype();
+            size_t elem_size = 0;
+            std::string typestr;
+            if (dtype == "complex64") {
+              elem_size = sizeof(std::complex<float>);
+              typestr = "<c8";
+            } else if (dtype == "float32") {
+              elem_size = sizeof(float);
+              typestr = "<f4";
+            } else {
+              throw std::runtime_error("Unsupported dtype: " + dtype);
+            }
+
+            const auto data = reinterpret_cast<std::uintptr_t>(
+                static_cast<char *>(buf.ptr) + offset * elem_size);
+            return GpuBufferView(std::move(alloc_obj), data, get_dims(*shape),
+                                 typestr);
+          },
+          py::arg("allocation"), py::arg("temporal_idx"), py::arg("ru_idx"),
+          py::arg("data_type") = "values",
+          "gpu_view(allocation: CIRAllocation, temporal_idx: int, ru_idx: "
+          "int, data_type: str = \"values\") -> GpuBufferView\n\n"
+          "GPU-resident view of one CIR tensor, sliced like to_numpy but "
+          "with no host\nround trip.  The returned object exposes "
+          "__cuda_array_interface__, so any\nGPU framework wraps it without "
+          "a copy, e.g. cupy.asarray(view).\n\n"
+          "LOCAL_IPC: zero-copy view of the server's buffer.  REMOTE: the "
+          "buffer is\npulled once into client GPU memory and views alias "
+          "it.  Mixing with\nto_numpy on the same buffer type is not "
+          "supported in REMOTE mode\n(whichever runs first fixes the buffer "
+          "placement).\n\n"
+          "Lifetime: views are valid until deallocate_cirs_memory() releases "
+          "the\nallocation.  Treat the memory as read-only.\n\n"
+          "Args:\n"
+          "    allocation (CIRAllocation): The allocation (must have called "
+          "get_cirs first)\n"
+          "    temporal_idx (int): Actual slot or timestep index\n"
+          "    ru_idx (int): Actual RU index\n"
+          "    data_type (str): 'values', 'delays', "
+          "'angles_of_departure', or 'angles_of_arrival'\n\n"
+          "Raises:\n"
+          "    RuntimeError: If the requested temporal index or RU is not "
+          "present in the allocation, `data_type` is unsupported, the buffer "
+          "was already fetched to CPU memory, or the data transfer fails.\n\n"
+          "Returns:\n"
+          "    GpuBufferView: GPU view of that `(temporal, RU)` slice, "
+          "exposing __cuda_array_interface__.\n\n"
+          "Example:\n"
+          "    view = client.gpu_view(alloc, 3, 40)\n"
+          "    values = cupy.asarray(view)  # zero-copy\n")
+#endif
+
       // Return all CIR data as nested dict: {slot: {ru: numpy_array}}
       .def(
           "to_numpy_all_cir",
@@ -1629,10 +1810,15 @@ PYBIND11_MODULE(dt_client, m) {
                 self.FetchBuffer(allocation, "values", MemoryType::CPU);
             auto delays_buf =
                 self.FetchBuffer(allocation, "delays", MemoryType::CPU);
-            auto aod_buf = self.FetchBuffer(allocation, "angles_of_departure",
-                                            MemoryType::CPU);
-            auto aoa_buf = self.FetchBuffer(allocation, "angles_of_arrival",
-                                            MemoryType::CPU);
+            const bool has_angles = allocation.ValidateAnglesAllocation();
+            std::optional<ScopedBuffer> aod_buf;
+            std::optional<ScopedBuffer> aoa_buf;
+            if (has_angles) {
+              aod_buf = self.FetchBuffer(allocation, "angles_of_departure",
+                                         MemoryType::CPU);
+              aoa_buf = self.FetchBuffer(allocation, "angles_of_arrival",
+                                         MemoryType::CPU);
+            }
 
             py::dict values_dict, delays_dict, aod_dict, aoa_dict;
 
@@ -1651,14 +1837,6 @@ PYBIND11_MODULE(dt_client, m) {
                 int64_t delays_offset =
                     allocation.delays_time_step_offsets[ts_pos] +
                     allocation.delays_ru_offsets_per_ts[ts_pos][ru_pos];
-                int64_t aod_offset =
-                    allocation.angles_of_departure_time_step_offsets[ts_pos] +
-                    allocation
-                        .angles_of_departure_ru_offsets_per_ts[ts_pos][ru_pos];
-                int64_t aoa_offset =
-                    allocation.angles_of_arrival_time_step_offsets[ts_pos] +
-                    allocation
-                        .angles_of_arrival_ru_offsets_per_ts[ts_pos][ru_pos];
 
                 slot_values[py::int_(ru_idx)] = buffer_to_numpy(
                     values_buf, values_offset,
@@ -1667,19 +1845,32 @@ PYBIND11_MODULE(dt_client, m) {
                 slot_delays[py::int_(ru_idx)] = buffer_to_numpy(
                     delays_buf, delays_offset,
                     allocation.delays_shapes_per_ts[ts_pos][ru_pos]);
-                slot_aod[py::int_(ru_idx)] = buffer_to_numpy(
-                    aod_buf, aod_offset,
-                    allocation
-                        .angles_of_departure_shapes_per_ts[ts_pos][ru_pos]);
-                slot_aoa[py::int_(ru_idx)] = buffer_to_numpy(
-                    aoa_buf, aoa_offset,
-                    allocation.angles_of_arrival_shapes_per_ts[ts_pos][ru_pos]);
+                if (has_angles) {
+                  int64_t aod_offset =
+                      allocation.angles_of_departure_time_step_offsets[ts_pos] +
+                      allocation.angles_of_departure_ru_offsets_per_ts[ts_pos]
+                                                                      [ru_pos];
+                  int64_t aoa_offset =
+                      allocation.angles_of_arrival_time_step_offsets[ts_pos] +
+                      allocation
+                          .angles_of_arrival_ru_offsets_per_ts[ts_pos][ru_pos];
+                  slot_aod[py::int_(ru_idx)] = buffer_to_numpy(
+                      *aod_buf, aod_offset,
+                      allocation
+                          .angles_of_departure_shapes_per_ts[ts_pos][ru_pos]);
+                  slot_aoa[py::int_(ru_idx)] = buffer_to_numpy(
+                      *aoa_buf, aoa_offset,
+                      allocation
+                          .angles_of_arrival_shapes_per_ts[ts_pos][ru_pos]);
+                }
               }
 
               values_dict[py::int_(slot_idx)] = slot_values;
               delays_dict[py::int_(slot_idx)] = slot_delays;
-              aod_dict[py::int_(slot_idx)] = slot_aod;
-              aoa_dict[py::int_(slot_idx)] = slot_aoa;
+              if (has_angles) {
+                aod_dict[py::int_(slot_idx)] = slot_aod;
+                aoa_dict[py::int_(slot_idx)] = slot_aoa;
+              }
             }
 
             py::dict result;
@@ -1860,9 +2051,9 @@ PYBIND11_MODULE(dt_client, m) {
           "Returns:\n"
           "    dict: success, s3_url, message, request_id\n\n"
           "Example:\n"
-          "    from _config import S3Config\n"
-          "    from dt_client import OSMTask\n"
-          "    s3 = S3Config(bucket='warehouse', provider='minio', "
+          "    from aodt_client.config import S3Config\n"
+          "    from aodt_client import OSMTask\n"
+          "    s3 = S3Config(bucket='warehouse', provider='s3compatible', "
           "endpoint_url='http://...')\n"
           "    task = OSMTask(output_folder_key='test', "
           "coords=(-122.34, 47.60, -122.33, 47.61), "
@@ -1891,5 +2082,5 @@ PYBIND11_MODULE(dt_client, m) {
            &DigitalTwinClient::StopServerLogStreaming,
            "Stop the server log streaming background thread\n\n"
            "Cancels the gRPC stream and waits for the thread to finish.\n"
-           "Safe to call even if streaming was never started.");
+           "Safe to call even if streaming was never started. ");
 }

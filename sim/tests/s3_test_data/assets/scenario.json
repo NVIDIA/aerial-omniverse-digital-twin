@@ -1,0 +1,235 @@
+{
+  "sim_batches": {
+    "displayName": "Simulation Batches",
+    "doc": "Number of simulation batches",
+    "value": 1
+  },
+  "sim_channel_model_3gpp_enabled": {
+    "displayName": "3GPP Channel Model Enabled",
+    "doc": "Enable 3GPP channel model",
+    "value": false
+  },
+  "sim_channel_model_3gpp_intersite_distance_m": {
+    "displayName": "Intersite Distance (m)",
+    "doc": "3GPP Intersite Distance in meters",
+    "value": 200.0
+  },
+  "sim_channel_model_3gpp_min_ru_ue_distance_m": {
+    "displayName": "Min RU-UE Distance (m)",
+    "doc": "3GPP Minimum RU-UE Distance in meters",
+    "value": 10.0
+  },
+  "sim_channel_model_3gpp_num_cells": {
+    "displayName": "Number of Cells",
+    "doc": "3GPP Number of Cells",
+    "value": 1
+  },
+  "sim_channel_model_3gpp_o2i_building_penetration": {
+    "displayName": "O2I Building Penetration",
+    "doc": "3GPP Outdoor-to-Indoor Building Penetration Model",
+    "value": "Low Loss"
+  },
+  "sim_channel_model_3gpp_o2i_car_penetration": {
+    "displayName": "O2I Car Penetration",
+    "doc": "3GPP Outdoor-to-Indoor Car Penetration Model",
+    "value": "Basic Loss"
+  },
+  "sim_channel_model_3gpp_path_loss_equation": {
+    "displayName": "Path Loss Equation",
+    "doc": "3GPP Path Loss Equation",
+    "value": "Standard"
+  },
+  "sim_channel_model_3gpp_path_loss_shadowing_enabled": {
+    "displayName": "Path Loss Shadowing Enabled",
+    "doc": "Enable 3GPP Path Loss Shadowing",
+    "value": true
+  },
+  "sim_channel_model_3gpp_scenario": {
+    "displayName": "3GPP Scenario",
+    "doc": "3GPP Scenario Type",
+    "value": "UMi - Street Canyon"
+  },
+  "sim_duration": {
+    "displayName": "Simulation Duration (s)",
+    "doc": "Duration of simulation in seconds",
+    "value": 1.0
+  },
+  "sim_em_diffuse_type": {
+    "displayName": "EM Diffuse Type",
+    "doc": "Electromagnetic Diffuse Scattering Type",
+    "value": 0
+  },
+  "sim_em_interactions": {
+    "displayName": "EM Interactions",
+    "doc": "Max number of electromagnetic interactions (bounces)",
+    "value": 5
+  },
+  "sim_em_max_num_paths_per_ant_pair": {
+    "displayName": "Max Paths per Antenna Pair",
+    "doc": "Maximum number of paths per antenna pair",
+    "value": 1000
+  },
+  "sim_em_rays": {
+    "displayName": "EM Rays (thousands)",
+    "doc": "Number of rays in thousands",
+    "value": 500
+  },
+  "sim_em_sphere_radius": {
+    "displayName": "EM Sphere Radius (m)",
+    "doc": "Radius of the receiver sphere in meters",
+    "value": 2.0
+  },
+  "sim_em_vegetation_model": {
+    "displayName": "Vegetation Model",
+    "doc": "Electromagnetic Vegetation Model",
+    "value": 0
+  },
+  "sim_enable_dynamic_scattering": {
+    "displayName": "Enable Dynamic Scattering",
+    "doc": "Enable dynamic scattering effects",
+    "value": false
+  },
+  "sim_enable_wideband": {
+    "displayName": "Enable Wideband",
+    "doc": "Enable wideband simulation",
+    "value": false
+  },
+  "sim_gnb_panel_type": {
+    "displayName": "gNB Panel Type",
+    "doc": "Type of gNB antenna panel",
+    "value": 2
+  },
+  "sim_interval": {
+    "displayName": "Simulation Interval (s)",
+    "doc": "Time interval between steps in seconds",
+    "value": 1.0
+  },
+  "sim_is_seeded": {
+    "displayName": "Is Seeded",
+    "doc": "Use fixed seed for randomization",
+    "value": false
+  },
+
+  "sim_num_procedural_ues": {
+    "displayName": "Num Procedural UEs",
+    "doc": "Number of procedurally generated UEs",
+    "value": 0
+  },
+  "sim_num_users": {
+    "displayName": "Num Users",
+    "doc": "Total number of users",
+    "value": 0
+  },
+
+  "sim_perc_indoor_procedural_ues": {
+    "displayName": "Percentage Indoor UEs",
+    "doc": "Percentage of procedural UEs placed indoors",
+    "value": 0.0
+  },
+
+  "sim_samples_per_slot": {
+    "displayName": "Samples per Slot",
+    "doc": "Number of samples per slot",
+    "value": 0
+  },
+  "sim_seed": {
+    "displayName": "Random Seed",
+    "doc": "Seed for random number generation",
+    "value": 0
+  },
+  "sim_simulation_mode": {
+    "displayName": "Simulation Mode",
+    "doc": "Simulation mode identifier",
+    "value": 0
+  },
+  "sim_slots_per_batch": {
+    "displayName": "Slots per Batch",
+    "doc": "Number of slots per batch",
+    "value": 0
+  },
+  "sim_em_fast_mode": {
+    "displayName": "Fast Mode",
+    "doc": "Trace the receiver centres and derive the per-antenna-pair records from those paths (the default); off traces every antenna pair",
+    "value": 1
+  },
+  "sim_em_vram_budget_bytes": {
+    "displayName": "VRAM Budget Bytes",
+    "doc": "Solver VRAM planning budget in bytes; zero selects automatic sizing",
+    "value": 0
+  },
+  "sim_em_max_num_transmissions": {
+    "displayName": "Max Num Transmissions",
+    "doc": "Maximum number of transmission interactions on a path",
+    "value": 10
+  },
+  "sim_em_truncation_scope": {
+    "displayName": "Truncation Scope",
+    "doc": "Path-truncation scope enum value (0=Pooled, 1=CommonSet)",
+    "value": 1
+  },
+  "sim_em_write_truncation_receipts": {
+    "displayName": "Write Truncation Receipts",
+    "doc": "Emit slow-mode truncation-receipt diagnostics as INFO logs",
+    "value": true
+  },
+  "sim_em_write_cir_angles": {
+    "displayName": "Write CIR Angles",
+    "doc": "Base CIR-angle allocation setting; DT interactive allocations override it",
+    "value": false
+  },
+  "sim_ue_max_speed": {
+    "displayName": "UE Max Speed (m/s)",
+    "doc": "Maximum speed for UEs",
+    "value": 2.5
+  },
+  "sim_ue_min_speed": {
+    "displayName": "UE Min Speed (m/s)",
+    "doc": "Minimum speed for UEs",
+    "value": 1.5
+  },
+  "sim_ue_batch_drop_radius": {
+    "displayName": "UE Batch Drop Radius (m)",
+    "doc": "Radius for dropping batches of UEs",
+    "value": 10.0
+  },
+  "sim_ue_height": {
+    "displayName": "UE Height (m)",
+    "doc": "Height of UE from ground",
+    "value": 1.5
+  },
+  "sim_ue_panel_type": {
+    "displayName": "UE Panel Type",
+    "doc": "Type of UE antenna panel",
+    "value": 1
+  },
+  "sim_ue_radius": {
+    "displayName": "UE Radius (m)",
+    "doc": "Radius of UE representation",
+    "value": 0.5
+  },
+  "um_enable_urban_mobility": {
+    "displayName": "Enable Urban Mobility",
+    "doc": "Enable urban mobility simulation",
+    "value": false
+  },
+  "um_num_vehicles": {
+    "displayName": "Num Vehicles",
+    "doc": "Number of vehicles in urban mobility",
+    "value": 0
+  },
+  "pathViz_enableTemperatureColor": {
+    "displayName": "Enable Temperature Color",
+    "doc": "Enable temperature coloring for path visualization",
+    "value": true
+  },
+  "pathViz_raysWidth": {
+    "displayName": "Rays Width",
+    "doc": "Width of visualization rays",
+    "value": 8.0
+  },
+  "meters_per_unit": {
+    "displayName": "Meters per Unit",
+    "doc": "Scale factor: meters per unit",
+    "value": 0.01
+  }
+}

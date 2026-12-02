@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 // AODT Config - Asset Paths and PrimCollection
 
@@ -23,7 +25,6 @@ namespace aodt::config {
  */
 struct AssetPaths {
   std::string scenario;
-  std::string du;
   std::string ru;
   std::string ue;
   std::string panels;

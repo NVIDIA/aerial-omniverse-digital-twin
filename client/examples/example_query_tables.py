@@ -8,7 +8,7 @@ Query Simulation Result Tables -- Example Script
 Browse and query simulation results stored in Iceberg tables.
 Supports REST (e.g. Nessie) and AWS Glue catalog types.
 
-Quick start (local Nessie + MinIO -- defaults match docker compose):
+Quick start (local Nessie + local S3 -- defaults match docker compose):
 
     # List all databases and tables
     python3 example_query_tables.py list
@@ -46,14 +46,14 @@ AWS Glue catalog:
 
 Credentials:
 
-    # For the default worker MinIO deployment
-    AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+    # For the default worker local S3 deployment
+    AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \
         python3 example_query_tables.py query default.cirs
 
     # Or pass credentials explicitly
     python3 example_query_tables.py \
-        --s3-access-key minioadmin \
-        --s3-secret-key minioadmin \
+        --s3-access-key aodtadmin \
+        --s3-secret-key aodtadmin \
         query default.cirs
 
 Help:
@@ -424,8 +424,8 @@ def cmd_query(
         files = [task.file.file_path for task in scan.plan_files()]
     except Exception as e:
         print(f"Error: Cannot plan table scan for '{table_name}': {e}")
-        print("  If this is a MinIO-backed catalog, provide object-store credentials:")
-        print("    AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \\")
+        print("  If this is a local-S3-backed catalog, provide object-store credentials:")
+        print("    AWS_ACCESS_KEY_ID=aodtadmin AWS_SECRET_ACCESS_KEY=aodtadmin \\")
         print(f"        python3 {os.path.basename(__file__)} query {table_name}")
         print("  Or use --s3-access-key / --s3-secret-key.")
         return
@@ -501,7 +501,7 @@ Query Simulation Result Tables
 ================================
 Browse and query simulation results (CIRs, CFRs, raypaths, etc.).
 
-Quick start (local Nessie + MinIO):
+Quick start (local Nessie + local S3):
   python3 example_query_tables.py list
   python3 example_query_tables.py describe default.cirs
   python3 example_query_tables.py query default.cirs --limit 5

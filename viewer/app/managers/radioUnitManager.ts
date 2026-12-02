@@ -6,12 +6,22 @@
 import { localToCartographic } from "@/services/cesium";
 import type { RadioUnit } from "@/types";
 import * as Cesium from "cesium";
-import { findClosestMatchingDuId } from "@/utils/ruDuAutoAssign";
-import { distributedUnitManager } from "./distributedUnitManager";
 import { panelManager } from "./panelManager";
 import { fetchFromDataSource } from "./dataLoader";
 
 type Subscriber = (radioUnits: Map<number, RadioUnit>) => void;
+
+/** Heading/pitch of an RU from its mechanical azimuth and tilt in degrees. */
+export function orientationFromMechAngles(
+  mechAzimuthDeg: number,
+  mechTiltDeg: number,
+): Cesium.HeadingPitchRoll {
+  return Cesium.HeadingPitchRoll.fromDegrees(
+    Number.isFinite(mechAzimuthDeg) ? mechAzimuthDeg : 0,
+    Number.isFinite(mechTiltDeg) ? mechTiltDeg : 0,
+    0,
+  );
+}
 
 /**
  * Manager class for radio units
@@ -54,21 +64,8 @@ export class RadioUnitManager {
    * Add a radio unit
    */
   add(ru: RadioUnit): void {
-    let resolved = ru;
-    if (!ru.duManualAssign) {
-      const assignedDuId = findClosestMatchingDuId(
-        ru,
-        distributedUnitManager.getAll(),
-        panelManager.getAll(),
-      );
-      resolved = {
-        ...ru,
-        duId: assignedDuId !== null ? assignedDuId : -1,
-      };
-    }
-
     const newMap = new Map(this.radioUnits);
-    newMap.set(resolved.id, resolved);
+    newMap.set(ru.id, ru);
     this.radioUnits = newMap;
     this.notify();
   }
@@ -90,29 +87,22 @@ export class RadioUnitManager {
     const existing = this.radioUnits.get(id);
     if (!existing) return;
 
-    let merged: RadioUnit = { ...existing, ...updates };
-
-    if (!merged.duManualAssign) {
-      const shouldRecomputeDu =
-        updates.duManualAssign === false ||
-        ("panelType" in updates && updates.panelType !== undefined) ||
-        ("position" in updates && updates.position !== undefined);
-
-      if (shouldRecomputeDu) {
-        const assignedDuId = findClosestMatchingDuId(
-          merged,
-          distributedUnitManager.getAll(),
-          panelManager.getAll(),
-        );
-        merged = {
-          ...merged,
-          duId: assignedDuId !== null ? assignedDuId : -1,
-        };
-      }
+    const next: RadioUnit = { ...existing, ...updates };
+    // The rendered model reads `orientation`; mech_azimuth / mech_tilt are
+    // the editable degrees it is derived from. Keep them in step when only
+    // the angles were changed (properties panel, YAML update entries).
+    if (
+      !("orientation" in updates) &&
+      ("mechAzimuth" in updates || "mechTilt" in updates)
+    ) {
+      next.orientation = orientationFromMechAngles(
+        next.mechAzimuth,
+        next.mechTilt,
+      );
     }
 
     const newMap = new Map(this.radioUnits);
-    newMap.set(id, merged);
+    newMap.set(id, next);
     this.radioUnits = newMap;
     this.notify();
   }
@@ -168,15 +158,13 @@ export class RadioUnitManager {
 
       return {
         // Map Parquet column names to expected field names
-        id: ru.id ?? ru.ID,
-        subcarrier_spacing: ru.subcarrier_spacing,
-        fft_size: ru.fft_size,
-        radiated_power: ru.radiated_power,
-        height: ru.height,
-        mech_azimuth: ru.mech_azimuth,
-        mech_tilt: ru.mech_tilt,
-        du_id: ru.du_id,
-        du_manual_assign: ru.du_manual_assign,
+        id: toNumber(ru.ID ?? ru.id),
+        subcarrier_spacing: toNumber(ru.subcarrier_spacing),
+        fft_size: toNumber(ru.fft_size),
+        radiated_power: toNumber(ru.radiated_power),
+        height: toNumber(ru.height),
+        mech_azimuth: toNumber(ru.mech_azimuth),
+        mech_tilt: toNumber(ru.mech_tilt),
         position: position,
         panel: panel,
       };
@@ -189,11 +177,18 @@ export class RadioUnitManager {
   private processRadioUnitData(rus: any[]): Map<number, RadioUnit> {
     const result = new Map<number, RadioUnit>();
 
-    // Normalize data structure for MinIO/Parquet sources
+    // Normalize data structure for S3/Parquet sources
     const normalizedData = this.normalizeParquetData(rus);
 
     for (const ru of normalizedData) {
+      // The DB position is the antenna panel centre, which sits `height`
+      // metres above the mount point. The viewer stores the mount point and
+      // adds `height` back when rendering.
       const cartographic = localToCartographic(ru.position);
+      const mountOffset = Number.isFinite(Number(ru.height))
+        ? Number(ru.height)
+        : 0;
+      cartographic.height -= mountOffset;
       const orientation = Cesium.HeadingPitchRoll.fromDegrees(
         ru.mech_azimuth,
         ru.mech_tilt,
@@ -215,14 +210,14 @@ export class RadioUnitManager {
         },
         orientation: orientation,
         cellId: ru.id,
-        duId: ru.du_id,
-        duManualAssign: ru.du_manual_assign,
         enableRays: true,
+        fftSize: ru.fft_size,
+        subcarrierSpacingKHz: ru.subcarrier_spacing / 1000,
         height: ru.height,
         mechAzimuth: ru.mech_azimuth,
         mechTilt: ru.mech_tilt,
         panelType: panel?.name ?? "",
-        radiatedPower: ru.radiated_power,
+        radiatedPower: 10 * Math.log10(ru.radiated_power) + 30,
         carrierFreqMHz: panel ? panel.referenceFreq / 1e6 : undefined,
       });
     }

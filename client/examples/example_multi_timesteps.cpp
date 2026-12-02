@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "client.h"
 #include "example_generate_yaml_config.hpp"
@@ -77,8 +79,7 @@ int main(int argc, char **argv) {
   cudaGetDeviceProperties(&prop, 0);
   LOG(INFO) << "CUDA Device: " << prop.name;
 
-  DigitalTwinClient client(
-      grpc::CreateChannel(server_address, grpc::InsecureChannelCredentials()));
+  DigitalTwinClient client(CreateDigitalTwinChannel(server_address));
 
   // Start streaming server logs to a local file (non-blocking)
   client.StartServerLogStreaming("dt_server.log", "INFO");
@@ -129,7 +130,7 @@ int main(int argc, char **argv) {
                                    .lexically_normal()
                                    .string();
     genExampleYamlString("test_data/maps/tokyo", asset_config, "test_dt_db", "",
-                         yaml_content);
+                         yaml_content, false);
   } else {
     LOG(ERROR) << "Invalid YAML option: " << yaml_option;
     return 1;
@@ -196,9 +197,13 @@ int main(int argc, char **argv) {
             << (is_full_antenna_pair ? "true" : "false");
 
   DigitalTwinClient::CIRBatchAllocation allocation;
+  const bool write_cir_angles = true;
+  // A trailing allow_host_resident_results = true would let the server place
+  // these buffers in host-resident memory instead of refusing an allocation
+  // that does not fit the device (slower to read).
   if (!client.AllocateCIRResultsMemory(ru_indices, ue_indices_per_ru,
-                                       is_full_antenna_pair, allocation,
-                                       num_time_steps)) {
+                                       write_cir_angles, is_full_antenna_pair,
+                                       allocation, num_time_steps)) {
     LOG(ERROR) << "Failed to allocate CIR batch memory";
     return 1;
   }
@@ -329,7 +334,7 @@ int main(int argc, char **argv) {
 
   DigitalTwinClient::CIRBatchAllocation per_ts_allocation;
   if (!client.AllocateCIRResultsMemory(ru_indices_per_ts, ue_indices_per_ts,
-                                       is_full_antenna_pair,
+                                       write_cir_angles, is_full_antenna_pair,
                                        per_ts_allocation)) {
     LOG(ERROR) << "Failed to allocate per-time-step CIR batch memory";
     return 1;

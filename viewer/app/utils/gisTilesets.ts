@@ -4,7 +4,7 @@
  */
 
 /**
- * Build 3D Tiles layer URLs from MinIO/S3 endpoint + GIS scene path (YML gis.scene.scene_url).
+ * Build 3D Tiles layer URLs from S3 endpoint + GIS scene path (YML gis.scene.scene_url).
  */
 import type { TilesetConfig } from "@/types";
 
@@ -17,10 +17,10 @@ export const GIS_TILESET_SUBFOLDERS = [
   "vegetation",
 ] as const;
 
-/** Fallback first path segment when MinIO “S3 bucket name” / YAML bucket is empty. */
+/** Fallback first path segment when the “S3 bucket name” setting / YAML bucket is empty. */
 export const DEFAULT_S3_WAREHOUSE_SEGMENT = "warehouse";
 
-const MINIO_SETTINGS_KEY = "minio_settings";
+const S3_SETTINGS_KEY = "s3_settings";
 
 export function normalizeS3EndpointForTiles(endpoint: string): string {
   let e = endpoint.trim();
@@ -66,7 +66,7 @@ export function normalizeSceneToDatasetRoot(sceneUrl: string): string {
 }
 
 /**
- * Dataset path for MinIO object keys: &lt;bucket&gt;/&lt;dataset&gt;/viz/tiles/…
+ * Dataset path for S3 object keys: &lt;bucket&gt;/&lt;dataset&gt;/viz/tiles/…
  * Strips a leading `&lt;bucket&gt;/` if the user pasted a full key, and extracts the path from a full URL.
  */
 export function normalizeWarehouseGisDatasetPath(
@@ -164,7 +164,7 @@ export function mergeSavedTilesetPreferences(
 }
 
 /**
- * Reads minio_settings (s3Endpoint, s3BucketName) and gis_scene_url from localStorage.
+ * Reads s3_settings (s3Endpoint, s3BucketName) and gis_scene_url from localStorage.
  * Legacy key `warehouse` is still read. Tile URLs use …/&lt;bucket&gt;/&lt;dataset&gt;/viz/tiles/…
  */
 export function buildGisTilesetConfigsFromStorage(): TilesetConfig[] {
@@ -174,7 +174,7 @@ export function buildGisTilesetConfigsFromStorage(): TilesetConfig[] {
   let sceneUrl = "";
   let s3BucketSegment = "";
   try {
-    const raw = localStorage.getItem(MINIO_SETTINGS_KEY);
+    const raw = localStorage.getItem(S3_SETTINGS_KEY);
     if (raw) {
       const p = JSON.parse(raw) as {
         s3Endpoint?: string;

@@ -5,12 +5,11 @@
 
 import { describe, it, expect } from "vitest";
 import {
+  applyRayLimits,
+  orderRaysByPriority,
   selectRaysForBudget,
-  selectDetailRays,
+  sparseTimeSteps,
   GLOBAL_RAY_BUDGET,
-  DETAIL_RAY_BUDGET,
-  DETAIL_TIMESTEP_RADIUS,
-  rayFingerprint,
 } from "./rayBudget";
 
 function ray(
@@ -90,41 +89,69 @@ describe("selectRaysForBudget", () => {
   });
 });
 
-describe("selectDetailRays", () => {
-  it("exports detail budget defaults", () => {
-    expect(DETAIL_RAY_BUDGET).toBe(500);
-    expect(DETAIL_TIMESTEP_RADIUS).toBe(3);
+describe("orderRaysByPriority", () => {
+  it("orders every ray as the budget would pick them", () => {
+    const rays = [
+      { ue_id: 2, time_idx: 0, power_dB: -50 },
+      { ue_id: 1, time_idx: 1, power_dB: -20 },
+      { ue_id: 1, time_idx: 0, power_dB: -40 },
+      { ue_id: 1, time_idx: 0, power_dB: -10 },
+    ];
+
+    const ordered = orderRaysByPriority(rays);
+
+    expect(ordered).toEqual([
+      { ue_id: 1, time_idx: 0, power_dB: -10 },
+      { ue_id: 1, time_idx: 1, power_dB: -20 },
+      { ue_id: 2, time_idx: 0, power_dB: -50 },
+      { ue_id: 1, time_idx: 0, power_dB: -40 },
+    ]);
+    expect(selectRaysForBudget(rays, 3)).toEqual(ordered.slice(0, 3));
+  });
+});
+
+describe("sparseTimeSteps", () => {
+  it("keeps every Nth time step, ascending", () => {
+    expect([...sparseTimeSteps([5, 0, 1, 2, 3, 4, 3], 2)]).toEqual([0, 2, 4]);
   });
 
-  it("excludes baseline fingerprints then applies the budget", () => {
-    const baseline = [
-      ray(1, 5, -10, 1, [
-        [0, 0, 0],
-        [1, 0, 0],
-      ]),
-    ];
-    const candidates = [
-      ray(1, 5, -10, 1, [
-        [0, 0, 0],
-        [1, 0, 0],
-      ]), // same as baseline
-      ray(1, 5, -20, 1, [
-        [0, 0, 0],
-        [2, 0, 0],
-      ]),
-      ray(1, 6, -15, 1, [
-        [0, 0, 0],
-        [3, 0, 0],
-      ]),
-    ];
+  it("keeps every time step for a sparsity of 1 or less", () => {
+    expect([...sparseTimeSteps([2, 1], 1)]).toEqual([1, 2]);
+    expect([...sparseTimeSteps([2, 1], 0)]).toEqual([1, 2]);
+  });
+});
 
-    const detail = selectDetailRays(candidates, baseline, 10);
-    expect(detail).toHaveLength(2);
-    expect(detail.map((r) => r.power_dB).sort((a, b) => b - a)).toEqual([
-      -15, -20,
+describe("applyRayLimits", () => {
+  const rays = [
+    ray(1, 0, -30),
+    ray(1, 0, -10),
+    ray(1, 1, -10),
+    ray(1, 2, -20),
+    ray(1, 2, -10, 2),
+  ];
+
+  it("returns the rays unchanged without limits", () => {
+    expect(
+      applyRayLimits(rays, { raysSparsity: 1, maxVisibleRayPaths: 0 }),
+    ).toBe(rays);
+  });
+
+  it("keeps the strongest rays of each RU, UE and time step", () => {
+    const kept = applyRayLimits(rays, {
+      raysSparsity: 1,
+      maxVisibleRayPaths: 1,
+    });
+    expect(kept).toHaveLength(4);
+    expect(kept).not.toContain(rays[0]);
+  });
+
+  it("picks sparse time steps from the rays unless given", () => {
+    const limits = { raysSparsity: 2, maxVisibleRayPaths: 0 };
+    expect(applyRayLimits(rays, limits).map((r) => r.time_idx)).toEqual([
+      0, 0, 2, 2,
     ]);
     expect(
-      detail.every((r) => rayFingerprint(r) !== rayFingerprint(baseline[0])),
-    ).toBe(true);
+      applyRayLimits(rays, limits, new Set([1])).map((r) => r.time_idx),
+    ).toEqual([1]);
   });
 });

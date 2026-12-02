@@ -46,7 +46,7 @@ export const TopHeader: React.FC = () => {
     }
   }, []);
 
-  // Keep hasYmlFile in sync when other components (e.g. MinIOSettings)
+  // Keep hasYmlFile in sync when other components (e.g. S3Settings)
   // write YAML to localStorage outside the editor flow.
   useEffect(() => {
     const handleStorageUpdate = () => setHasYmlFile(hasStoredYmlFile());
@@ -81,7 +81,9 @@ export const TopHeader: React.FC = () => {
   const handleDownloadMaterialAssignment = useCallback(() => {
     const map = useViewerStore.getState().surfaceMaterialAssignments;
     const sorted: Record<string, string> = {};
-    for (const k of Object.keys(map).sort()) {
+    // Code-unit order, the same order the default sort produces for strings.
+    const keys = Object.keys(map).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const k of keys) {
       sorted[k] = map[k];
     }
     const blob = new Blob([JSON.stringify(sorted, null, 4)], {
@@ -128,7 +130,7 @@ export const TopHeader: React.FC = () => {
             </svg>
             <div className="ml-4 border-l border-gray-700 pl-4">
               <div className="text-white font-semibold text-sm tracking-wide">
-                Aerial Digital Twin
+                Aerial Omniverse Digital Twin
               </div>
             </div>
           </div>

@@ -14,19 +14,22 @@ fall back to defaults. For TerraformConfig nested overrides, see
 example_prepare_map_terraform.py.
 
 Usage:
-    python example_prepare_map.py --s3_endpoint http://10.152.138.172:9002
-    python example_prepare_map.py --task gml --s3_endpoint http://10.152.138.172:9002
+    python example_prepare_map.py --s3_endpoint http://10.152.138.172:9000
+    python example_prepare_map.py --task gml --s3_endpoint http://10.152.138.172:9000
 """
 
 import sys
 import argparse
 
 try:
-    import dt_client
-    from dt_client import OSMTask, GMLTask
-    from _config import S3Config
+    import aodt_client
+    from aodt_client import OSMTask, GMLTask
+    try:
+        from aodt_client.config import S3Config  # installed package
+    except ImportError:
+        from _config import S3Config  # development build via PYTHONPATH
 except ImportError:
-    print("Error: dt_client or _config module not found.")
+    print("Error: aodt_client or _config module not found.")
     print("Make sure the Python bindings are built and installed.")
     sys.exit(1)
 
@@ -34,7 +37,7 @@ except ImportError:
 def main(args: argparse.Namespace):
     print(f"Connecting to Digital Twin server at {args.server_address}")
 
-    client = dt_client.DigitalTwinClient(args.server_address)
+    client = aodt_client.DigitalTwinClient(args.server_address)
     client.start_server_log_streaming("dt_server.log", "INFO")
 
     s3 = S3Config(
@@ -51,7 +54,7 @@ def main(args: argparse.Namespace):
             output_folder_key=args.output_folder_key,
             coords=(args.min_lon, args.min_lat, args.max_lon, args.max_lat),
             include_elevation=False,
-            ground_source="terrarium",
+            ground_source=None,  # DEM provider; only valid with include_elevation=True
             vegetation_source="procedural",
             vegetation_density=50.0,
             vegetation_scale_min=0.8,
@@ -63,6 +66,7 @@ def main(args: argparse.Namespace):
             cesium3dtiles_veg_instanced=True,
             rough=True,
             disable_interiors=False,
+            disable_mobility=True,
             terrain_clip_margin=None,
             terraform_config=None,
         )
@@ -105,17 +109,17 @@ if __name__ == "__main__":
     parser.add_argument("--output_folder_key", type=str, default="demo_gis/test_osm.usd")
 
     # S3
-    parser.add_argument("--s3_endpoint", type=str, default="", help="S3 endpoint URL. Required for MinIO; leave empty for AWS.")
+    parser.add_argument("--s3_endpoint", type=str, default="", help="S3 endpoint URL. Required for s3compatible; leave empty for AWS.")
     parser.add_argument("--s3_bucket", type=str, default="aerial-data")
-    parser.add_argument("--s3_provider", type=str, default=None, choices=["minio", "aws"], help="S3 provider. Defaults to 'minio' if --s3_endpoint is set, otherwise 'aws'.")
+    parser.add_argument("--s3_provider", type=str, default=None, choices=["s3compatible", "aws"], help="S3 provider. Defaults to 's3compatible' if --s3_endpoint is set, otherwise 'aws'.")
     parser.add_argument("--s3_access_key", type=str, default="")
     parser.add_argument("--s3_secret_key", type=str, default="")
 
     # OSM
-    parser.add_argument("--min_lon", type=float, default=-122.34)
-    parser.add_argument("--min_lat", type=float, default=47.60)
-    parser.add_argument("--max_lon", type=float, default=-122.33)
-    parser.add_argument("--max_lat", type=float, default=47.61)
+    parser.add_argument("--min_lon", type=float, default=-122.33)
+    parser.add_argument("--min_lat", type=float, default=47.61)
+    parser.add_argument("--max_lon", type=float, default=-122.32)
+    parser.add_argument("--max_lat", type=float, default=47.62)
 
     # GML
     parser.add_argument("--input_files", nargs="+", default=[])
@@ -124,14 +128,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.s3_provider is None:
-        args.s3_provider = "minio" if args.s3_endpoint else "aws"
+        args.s3_provider = "s3compatible" if args.s3_endpoint else "aws"
 
-    if args.s3_provider == "minio":
+    if args.s3_provider == "s3compatible":
         if not args.s3_endpoint:
-            args.s3_endpoint = "http://minio:9000"
+            args.s3_endpoint = "http://local-s3:9000"
         if not args.s3_access_key:
-            args.s3_access_key = "minioadmin"
+            args.s3_access_key = "aodtadmin"
         if not args.s3_secret_key:
-            args.s3_secret_key = "minioadmin"
+            args.s3_secret_key = "aodtadmin"
 
     sys.exit(main(args))

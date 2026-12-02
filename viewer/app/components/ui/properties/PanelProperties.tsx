@@ -4,6 +4,7 @@
  */
 
 import React, { useRef, useEffect } from "react";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { useViewerStore } from "../../../store/viewerStore";
 import { usePanels } from "@/hooks/entities";
 import { panelManager } from "~/managers/panelManager";
@@ -152,8 +153,8 @@ export const PanelProperties: React.FC = () => {
                     <label className="block text-xs text-gray-400 mb-1">
                       Horz Antennas
                     </label>
-                    <input
-                      type="number"
+                    <NumberInput
+                      integer
                       min="1"
                       className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white"
                       value={panel.numLocAntennaHorz}
@@ -168,8 +169,8 @@ export const PanelProperties: React.FC = () => {
                     <label className="block text-xs text-gray-400 mb-1">
                       Vert Antennas
                     </label>
-                    <input
-                      type="number"
+                    <NumberInput
+                      integer
                       min="1"
                       className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white"
                       value={panel.numLocAntennaVert}

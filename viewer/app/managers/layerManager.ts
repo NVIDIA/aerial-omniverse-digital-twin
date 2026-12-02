@@ -5,7 +5,6 @@
 
 import { raypathLayer } from "@/components/layers/RaypathLayer";
 import { radioUnitLayer } from "@/components/layers/RadioUnitLayer";
-import { distributedUnitLayer } from "@/components/layers/DistributedUnitLayer";
 import { scattererLayer } from "@/components/layers/ScattererLayer";
 import { userEquipmentLayer } from "@/components/layers/UserEquipmentLayer";
 import { spawnZoneLayer } from "@/components/layers/SpawnZoneLayer";
@@ -19,7 +18,6 @@ export class LayerManager {
   // Layers (each layer auto-subscribes to viewer and entity state from store)
   public readonly raypathLayer = raypathLayer;
   public readonly radioUnitLayer = radioUnitLayer;
-  public readonly distributedUnitLayer = distributedUnitLayer;
   public readonly scattererLayer = scattererLayer;
   public readonly userEquipmentLayer = userEquipmentLayer;
   public readonly spawnZoneLayer = spawnZoneLayer;
@@ -52,7 +50,6 @@ export class LayerManager {
     // Clear individual layers first (these remove specific entity types)
     this.raypathLayer.clear();
     this.radioUnitLayer.clear();
-    this.distributedUnitLayer.clear();
     this.scattererLayer.clear();
     this.userEquipmentLayer.clear();
     this.spawnZoneLayer.clear();

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 cmake_minimum_required(VERSION 3.20)
 project(_config_standalone LANGUAGES CXX) # this is a standalone build of the config module for the dt client
 
@@ -8,25 +11,28 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(ExternalProject)
 
 # Find Python and pybind11
-find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
 
-# Try to find pybind11 - if not found via CMake, use Python to locate it
-find_package(pybind11 CONFIG QUIET)
-if(NOT pybind11_FOUND)
-    message(STATUS "pybind11 not found via CMake, trying Python...")
-    execute_process(
-        COMMAND ${Python3_EXECUTABLE} -m pybind11 --cmakedir
-        OUTPUT_VARIABLE pybind11_DIR
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        RESULT_VARIABLE pybind11_RESULT
-    )
-    if(pybind11_RESULT EQUAL 0)
-        message(STATUS "Found pybind11 via Python at: ${pybind11_DIR}")
-        set(pybind11_DIR "${pybind11_DIR}" CACHE PATH "Path to pybind11 CMake files")
-        find_package(pybind11 REQUIRED)
-    else()
-        message(FATAL_ERROR "pybind11 not found. Install with: pip3 install pybind11")
-    endif()
+# Resolve pybind11 from Python3_EXECUTABLE first, not a generic find_package()
+# search: the latter can find an unrelated system pybind11 install (e.g. an
+# apt package) that has nothing to do with the interpreter this build was
+# actually pointed at, silently building against a mismatched pybind11/Python
+# version pair.
+execute_process(
+    COMMAND ${Python3_EXECUTABLE} -m pybind11 --cmakedir
+    OUTPUT_VARIABLE pybind11_DIR
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE pybind11_RESULT
+)
+if(pybind11_RESULT EQUAL 0)
+    message(STATUS "Found pybind11 via Python at: ${pybind11_DIR}")
+    set(pybind11_DIR "${pybind11_DIR}")
+    find_package(pybind11 CONFIG REQUIRED)
+else()
+    message(STATUS "pybind11 not importable from ${Python3_EXECUTABLE}, trying CMake's own search...")
+    unset(pybind11_DIR)
+    unset(pybind11_DIR CACHE)
+    find_package(pybind11 CONFIG REQUIRED)
 endif()
 
 if(MSVC)

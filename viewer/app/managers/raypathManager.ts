@@ -10,13 +10,15 @@ import {
   type RaypathFilterState,
 } from "@/store/utils/localStorage";
 import { fetchFromDataSource } from "./dataLoader";
-import { minioClient } from "@/services/database";
+import { s3Client } from "@/services/database";
 import {
-  DETAIL_RAY_BUDGET,
-  DETAIL_TIMESTEP_RADIUS,
-  GLOBAL_RAY_BUDGET,
-  selectDetailRays,
-  selectRaysForBudget,
+  DEFAULT_RAY_DISPLAY_PERCENT,
+  MAX_ROWS_PER_RAY_QUERY,
+  RAY_LOAD_CHUNK_TIMESTEPS,
+  applyRayLimits,
+  orderRaysByPriority,
+  sparseTimeSteps,
+  type RayLimits,
 } from "@/utils/rayBudget";
 
 type Subscriber = (raypaths: Raypath[]) => void;
@@ -27,12 +29,16 @@ type FilterSubscriber = (filters: RaypathFilterState) => void;
  * Handles loading raypath data from the database and managing state
  */
 class RaypathManager {
-  /** Published union of baseline + detail (what layers subscribe to). */
+  /** The rays drawn: the first `displayPercent` share of the cache. */
   private raypaths: Raypath[] = [];
-  private baselineRays: Raypath[] = [];
-  private detailRays: Raypath[] = [];
-  private detailGeneration = 0;
-  private baselineLoadGeneration = 0;
+  /** Every loaded ray, strongest first (see orderRaysByPriority). */
+  private cachedRays: Raypath[] = [];
+  /** Share (%) of the database's rays the cache holds. */
+  private loadedPercent = 0;
+  /** Share (%) of the database's rays to draw. */
+  private displayPercent = DEFAULT_RAY_DISPLAY_PERCENT;
+  private loadGeneration = 0;
+  private loadState: RayLoadState = { ...IDLE_LOAD_STATE };
   private subscribers: Set<Subscriber> = new Set();
   private filterSubscribers: Set<FilterSubscriber> = new Set();
 
@@ -261,24 +267,49 @@ class RaypathManager {
   }
 
   /**
-   * Replace baseline rays (clears any detail window).
+   * Replace the cached rays. They hold `loadedPercent` of the database's
+   * rays; the drawn share follows the display percentage.
    */
-  setAll(raypaths: Raypath[]): void {
-    this.baselineRays = [...raypaths];
-    this.detailRays = [];
-    this.detailGeneration += 1;
-    this.publishMerged();
+  setAll(
+    raypaths: Raypath[],
+    loadedPercent: number = this.loadedPercent,
+  ): void {
+    this.cachedRays = orderRaysByPriority(raypaths);
+    this.loadedPercent = loadedPercent;
+    this.publish();
   }
 
-  clearDetail(): void {
-    this.detailGeneration += 1;
-    if (this.detailRays.length === 0) return;
-    this.detailRays = [];
-    this.publishMerged();
+  /** Every cached ray, strongest first (not only the drawn share). */
+  getCached(): Raypath[] {
+    return this.cachedRays;
   }
 
-  private publishMerged(): void {
-    this.raypaths = [...this.baselineRays, ...this.detailRays];
+  /** Share (%) of the database's rays held in memory; 0 before a load. */
+  getLoadedPercent(): number {
+    return this.loadedPercent;
+  }
+
+  /**
+   * Draw `percent` of the database's rays from the cache, without reloading.
+   * Above the loaded share, everything loaded is drawn; the caller offers a
+   * reload for the rest.
+   */
+  setDisplayPercent(percent: number): void {
+    const next = sanitizePercent(percent);
+    if (next === this.displayPercent) return;
+    this.displayPercent = next;
+    this.publish();
+  }
+
+  private publish(): void {
+    const share =
+      this.loadedPercent > 0
+        ? Math.min(1, this.displayPercent / this.loadedPercent)
+        : 1;
+    this.raypaths = this.cachedRays.slice(
+      0,
+      Math.ceil(this.cachedRays.length * share),
+    );
 
     this.availableRuIds.clear();
     this.availableUeIds.clear();
@@ -295,64 +326,23 @@ class RaypathManager {
    * Clear all raypaths
    */
   clear(): void {
-    this.baselineLoadGeneration += 1;
-    this.baselineRays = [];
-    this.detailRays = [];
-    this.detailGeneration += 1;
+    this.loadGeneration += 1;
+    this.loadState = { ...IDLE_LOAD_STATE };
+    this.cachedRays = [];
+    this.loadedPercent = 0;
     this.raypaths = [];
     this.availableRuIds.clear();
     this.availableUeIds.clear();
     this.notify();
   }
 
-  isBaselineLoadCurrent(generation: number): boolean {
-    return generation === this.baselineLoadGeneration;
+  isLoadCurrent(generation: number): boolean {
+    return generation === this.loadGeneration;
   }
 
-  /**
-   * Load denser rays for centerTimeIdx ± radius when the timeline is stopped.
-   */
-  async loadDetailWindow(
-    centerTimeIdx: number,
-    radius: number = DETAIL_TIMESTEP_RADIUS,
-    budget: number = DETAIL_RAY_BUDGET,
-  ): Promise<void> {
-    if (!minioClient.hasCatalog() || !this.currentDatabase) return;
-
-    const generation = ++this.detailGeneration;
-    const tMin = centerTimeIdx - radius;
-    const tMax = centerTimeIdx + radius;
-
-    try {
-      const result = await fetchFromDataSource(
-        "raypaths",
-        this.currentDatabase,
-        {
-          where: `time_idx BETWEEN ${tMin} AND ${tMax}`,
-          // Extra headroom so we still have ~budget after excluding baseline.
-          rayBudget: budget + GLOBAL_RAY_BUDGET,
-        },
-      );
-
-      if (generation !== this.detailGeneration) return;
-
-      if (result.error || !result.data?.length) {
-        this.detailRays = [];
-        this.publishMerged();
-        return;
-      }
-
-      const processed = this.processRawRows(result.data);
-      const detail = selectDetailRays(processed, this.baselineRays, budget);
-
-      if (generation !== this.detailGeneration) return;
-
-      this.detailRays = detail;
-      this.publishMerged();
-    } catch (error) {
-      if (generation !== this.detailGeneration) return;
-      console.error("[RaypathManager] Detail window load failed:", error);
-    }
+  /** Progress of the current ray load, and whether the database has rays. */
+  getLoadState(): RayLoadState {
+    return this.loadState;
   }
 
   private processRawRows(data: any[]): Raypath[] {
@@ -458,42 +448,237 @@ class RaypathManager {
   }
 
   /**
-   * Load raypaths from MinIO / Iceberg (Parquet or catalog query).
-   * Returns the load generation so callers can ignore stale completions.
+   * Load `percent` (1-100) of the database's rays into memory, strongest
+   * first, keep those `limits` allow, and draw them. Returns the load
+   * generation so callers can ignore stale completions.
    */
-  async load(database: string): Promise<number> {
-    const generation = ++this.baselineLoadGeneration;
+  async load(
+    database: string,
+    percent: number = DEFAULT_RAY_DISPLAY_PERCENT,
+    limits: RayLimits = NO_RAY_LIMITS,
+  ): Promise<number> {
+    const generation = ++this.loadGeneration;
     this.currentDatabase = database;
-
+    const share = sanitizePercent(percent);
+    this.displayPercent = share;
+    // Start empty; catalog loads draw each chunk as it arrives.
+    this.loadState = { ...IDLE_LOAD_STATE, loading: true };
+    this.cachedRays = [];
+    this.loadedPercent = share;
+    this.publish();
     try {
-      const result = await fetchFromDataSource("raypaths", database);
-
-      if (generation !== this.baselineLoadGeneration) return generation;
-
-      if (result.error) {
-        console.error("[RaypathManager] MinIO load error:", result.error);
+      const rays = s3Client.hasCatalog()
+        ? await this.fetchCatalogRays(database, generation, share, limits)
+        : await this.fetchParquetRays(database, generation, share, limits);
+      if (rays === null || generation !== this.loadGeneration) {
         return generation;
       }
-
-      if (!result.data || result.data.length === 0) {
-        if (generation !== this.baselineLoadGeneration) return generation;
-        this.setAll([]);
-        return generation;
-      }
-
-      const validRaypaths = this.processRawRows(result.data);
-      const budgeted = selectRaysForBudget(validRaypaths, GLOBAL_RAY_BUDGET);
-      if (generation !== this.baselineLoadGeneration) return generation;
-      this.setAll(budgeted);
-      return generation;
+      this.loadState = { ...this.loadState, loading: false };
+      this.setAll(rays, share);
     } catch (error) {
-      console.error(
-        "[RaypathManager] Failed to load raypaths from MinIO:",
-        error,
-      );
-      return generation;
+      console.error("[RaypathManager] Failed to load raypaths:", error);
+      if (generation === this.loadGeneration) {
+        this.loadState = { ...this.loadState, loading: false, failed: true };
+        this.publish();
+      }
     }
+    return generation;
   }
+
+  /**
+   * Catalog: query the rays a few time steps at a time, each query asking
+   * the database for `percent` of that chunk's rays, so no single query
+   * holds more than MAX_ROWS_PER_RAY_QUERY rows. A chunk that hits the cap
+   * is split and queried again. Each chunk is limited and drawn as it
+   * arrives; the caller orders the whole set at the end. Null when a newer
+   * load started.
+   */
+  private async fetchCatalogRays(
+    database: string,
+    generation: number,
+    percent: number,
+    limits: RayLimits,
+  ): Promise<Raypath[] | null> {
+    const fraction = percent / 100;
+    const timeIdxs = await this.fetchTimeIndices(database);
+    if (generation !== this.loadGeneration) return null;
+
+    const query = (where?: string) =>
+      fetchFromDataSource("raypaths", database, {
+        where,
+        rayBudget: MAX_ROWS_PER_RAY_QUERY,
+        rayFraction: fraction,
+      });
+
+    if (timeIdxs.length === 0) {
+      // No time steps listed: a single capped query.
+      const result = await query();
+      if (generation !== this.loadGeneration) return null;
+      if (result.error && isMissingTable(result.error)) {
+        this.loadState = { ...this.loadState, noRayPaths: true };
+        return [];
+      }
+      if (result.error) throw new Error(result.error);
+      const rows = result.data ?? [];
+      if (rows.length >= MAX_ROWS_PER_RAY_QUERY) this.markTruncated();
+      return applyRayLimits(this.processRawRows(rows), limits);
+    }
+
+    // Sparsity keeps every Nth of the run's time steps, whichever chunk
+    // they fall in.
+    const keptTimes = sparseTimeSteps(timeIdxs, limits.raysSparsity);
+
+    const pending: number[][] = [];
+    for (let i = 0; i < timeIdxs.length; i += RAY_LOAD_CHUNK_TIMESTEPS) {
+      pending.push(timeIdxs.slice(i, i + RAY_LOAD_CHUNK_TIMESTEPS));
+    }
+
+    const rays: Raypath[] = [];
+    this.setChunkProgress(0, pending.length);
+    while (pending.length > 0) {
+      const chunk = pending.shift()!;
+      const first = chunk[0];
+      const last = chunk[chunk.length - 1];
+      const result = await query(`time_idx BETWEEN ${first} AND ${last}`);
+      if (generation !== this.loadGeneration) return null;
+      if (result.error && isMissingTable(result.error)) {
+        // The run exported no rays; no other chunk will find any.
+        this.loadState = { ...this.loadState, noRayPaths: true };
+        return [];
+      }
+      if (result.error) {
+        // The rest of the run still loads; the panel offers a reload.
+        this.loadState = { ...this.loadState, failed: true };
+        this.setChunkProgress(this.loadState.chunksDone + 1);
+        console.warn(
+          `[RaypathManager] Rays for time steps ${first}-${last} failed:`,
+          result.error,
+        );
+        continue;
+      }
+      const rows = result.data ?? [];
+      if (rows.length >= MAX_ROWS_PER_RAY_QUERY && chunk.length > 1) {
+        // The cap may have cut this chunk short: query each half instead.
+        const mid = Math.ceil(chunk.length / 2);
+        pending.unshift(chunk.slice(0, mid), chunk.slice(mid));
+        this.setChunkProgress(
+          this.loadState.chunksDone,
+          this.loadState.chunksTotal + 1,
+        );
+        continue;
+      }
+      if (rows.length >= MAX_ROWS_PER_RAY_QUERY) {
+        console.warn(
+          `[RaypathManager] Time step ${first} has more rays than one query ` +
+            `returns; kept the strongest ${MAX_ROWS_PER_RAY_QUERY} rows.`,
+        );
+        this.markTruncated();
+      }
+      const chunkRays = applyRayLimits(
+        this.processRawRows(rows),
+        limits,
+        keptTimes,
+      );
+      for (const ray of chunkRays) rays.push(ray);
+      // Draw what has arrived so far (ordered once the load completes).
+      this.cachedRays = rays;
+      this.setChunkProgress(this.loadState.chunksDone + 1);
+    }
+    return rays;
+  }
+
+  /** Fewer rays were read than the requested share: a source cap cut them. */
+  private markTruncated() {
+    this.loadState = { ...this.loadState, truncated: true };
+  }
+
+  /** Record chunk progress and redraw (the cached rays may have grown). */
+  private setChunkProgress(
+    chunksDone: number,
+    chunksTotal: number = this.loadState.chunksTotal,
+  ) {
+    this.loadState = { ...this.loadState, chunksDone, chunksTotal };
+    this.publish();
+  }
+
+  /** The run's time steps, ascending, from the time_info table. */
+  private async fetchTimeIndices(database: string): Promise<number[]> {
+    const result = await fetchFromDataSource("time_info", database);
+    if (result.error || !result.data) return [];
+    const idxs = new Set<number>();
+    for (const row of result.data) {
+      const t = Number(row.time_idx);
+      if (Number.isInteger(t)) idxs.add(t);
+    }
+    return [...idxs].sort((a, b) => a - b);
+  }
+
+  /**
+   * Parquet files: the source returns the rays it reads, up to its row cap;
+   * keep `percent` of them, strongest first, then apply `limits`. Sparsity
+   * picks its time steps from every ray read, not only the kept share.
+   * Null when a newer load started.
+   */
+  private async fetchParquetRays(
+    database: string,
+    generation: number,
+    percent: number,
+    limits: RayLimits,
+  ): Promise<Raypath[] | null> {
+    const result = await fetchFromDataSource("raypaths", database);
+    if (generation !== this.loadGeneration) return null;
+    if (result.error) throw new Error(result.error);
+    if (result.truncated) this.markTruncated();
+    const ordered = orderRaysByPriority(this.processRawRows(result.data ?? []));
+    const keptTimes = sparseTimeSteps(
+      ordered.map((r) => r.time_idx),
+      limits.raysSparsity,
+    );
+    return applyRayLimits(
+      ordered.slice(0, Math.ceil((ordered.length * percent) / 100)),
+      limits,
+      keptTimes,
+    );
+  }
+}
+
+/** Progress of a ray load. */
+export interface RayLoadState {
+  loading: boolean;
+  /** Catalog loads: time-step chunks queried so far, of chunksTotal. */
+  chunksDone: number;
+  chunksTotal: number;
+  /** The database has no raypaths table (the run exported no rays). */
+  noRayPaths: boolean;
+  /** Some or all of the rays failed to load; the cache is missing them. */
+  failed: boolean;
+  /**
+   * A source row cap stopped the load short, so the cache holds less than
+   * the requested share of the database's rays.
+   */
+  truncated: boolean;
+}
+
+const IDLE_LOAD_STATE: RayLoadState = {
+  loading: false,
+  chunksDone: 0,
+  chunksTotal: 0,
+  noRayPaths: false,
+  failed: false,
+  truncated: false,
+};
+
+const NO_RAY_LIMITS: RayLimits = { raysSparsity: 1, maxVisibleRayPaths: 0 };
+
+/** Whether a query error says the table does not exist. */
+function isMissingTable(error: string): boolean {
+  return /table not found/i.test(error);
+}
+
+/** A display or load share as a whole percent in 1-100. */
+function sanitizePercent(percent: number): number {
+  if (!Number.isFinite(percent)) return DEFAULT_RAY_DISPLAY_PERCENT;
+  return Math.min(100, Math.max(1, Math.round(percent)));
 }
 
 // Export singleton instance

@@ -21,9 +21,11 @@ from examples.beamforming.src.core.constants import (
     CFR_TABLE_FULL_NAME_TEMPLATE,
     CFR_TABLE_NAME,
     DEFAULT_ICEBERG_DATABASE,
+    DEFAULT_S3_REGION,
     DUCKDB_HTTPFS_INSTALL_SQL,
     DUCKDB_S3_ACCESS_KEY_SETTING,
     DUCKDB_S3_ENDPOINT_SETTING,
+    DUCKDB_S3_REGION_SETTING,
     DUCKDB_S3_SECRET_KEY_SETTING,
     DUCKDB_S3_URL_STYLE_PATH,
     DUCKDB_S3_URL_STYLE_SETTING,
@@ -65,6 +67,29 @@ RAYPATH_COLUMN_POINTS = "points"
 RAYPATH_COLUMN_RU_ANT_EL = "ru_ant_el"
 RAYPATH_COLUMN_UE_ANT_EL = "ue_ant_el"
 RAYPATH_POSITION_SAMPLE_ROWS_PER_RU = 4096
+
+
+def _configure_duckdb_s3(conn, s3_config) -> None:
+    """Point the DuckDB S3 reader at the configured endpoint.
+
+    Request signing needs a region, and S3-compatible endpoints reject the
+    empty default.
+    """
+    if not s3_config:
+        return
+    if s3_config.access_key:
+        conn.execute(f"SET {DUCKDB_S3_ACCESS_KEY_SETTING}='{s3_config.access_key}'")
+    if s3_config.secret_key:
+        conn.execute(f"SET {DUCKDB_S3_SECRET_KEY_SETTING}='{s3_config.secret_key}'")
+    region = s3_config.region or DEFAULT_S3_REGION
+    conn.execute(f"SET {DUCKDB_S3_REGION_SETTING}='{region}'")
+    if s3_config.endpoint_url:
+        endpoint = s3_config.endpoint_url.replace(URL_HTTP_PREFIX, "").replace(
+            URL_HTTPS_PREFIX, ""
+        )
+        conn.execute(f"SET {DUCKDB_S3_ENDPOINT_SETTING}='{endpoint}'")
+        conn.execute(f"SET {DUCKDB_S3_USE_SSL_SETTING}=false")
+        conn.execute(f"SET {DUCKDB_S3_URL_STYLE_SETTING}='{DUCKDB_S3_URL_STYLE_PATH}'")
 
 
 def _ordered_struct_values(ant_el_dict: dict) -> tuple:
@@ -480,20 +505,7 @@ def fetch_raypath_tx_positions_from_iceberg(
 
     conn = duckdb.connect()
     conn.execute(DUCKDB_HTTPFS_INSTALL_SQL)
-    if s3_config:
-        if s3_config.access_key:
-            conn.execute(f"SET {DUCKDB_S3_ACCESS_KEY_SETTING}='{s3_config.access_key}'")
-        if s3_config.secret_key:
-            conn.execute(f"SET {DUCKDB_S3_SECRET_KEY_SETTING}='{s3_config.secret_key}'")
-        if s3_config.endpoint_url:
-            endpoint = s3_config.endpoint_url.replace(URL_HTTP_PREFIX, "").replace(
-                URL_HTTPS_PREFIX, ""
-            )
-            conn.execute(f"SET {DUCKDB_S3_ENDPOINT_SETTING}='{endpoint}'")
-            conn.execute(f"SET {DUCKDB_S3_USE_SSL_SETTING}=false")
-            conn.execute(
-                f"SET {DUCKDB_S3_URL_STYLE_SETTING}='{DUCKDB_S3_URL_STYLE_PATH}'"
-            )
+    _configure_duckdb_s3(conn, s3_config)
 
     sampled_by_ru: Dict[int, List[Tuple[float, float, float]]] = {}
     try:
@@ -582,21 +594,7 @@ def fetch_raypath_ray_counts_by_tx_element_from_iceberg(
 
     conn = duckdb.connect()
     conn.execute(DUCKDB_HTTPFS_INSTALL_SQL)
-    if s3_config:
-        if s3_config.access_key:
-            conn.execute(f"SET {DUCKDB_S3_ACCESS_KEY_SETTING}='{s3_config.access_key}'")
-        if s3_config.secret_key:
-            conn.execute(f"SET {DUCKDB_S3_SECRET_KEY_SETTING}='{s3_config.secret_key}'")
-        if s3_config.endpoint_url:
-            endpoint = s3_config.endpoint_url.replace(URL_HTTP_PREFIX, "").replace(
-                URL_HTTPS_PREFIX,
-                "",
-            )
-            conn.execute(f"SET {DUCKDB_S3_ENDPOINT_SETTING}='{endpoint}'")
-            conn.execute(f"SET {DUCKDB_S3_USE_SSL_SETTING}=false")
-            conn.execute(
-                f"SET {DUCKDB_S3_URL_STYLE_SETTING}='{DUCKDB_S3_URL_STYLE_PATH}'"
-            )
+    _configure_duckdb_s3(conn, s3_config)
 
     ray_counts_by_ru: Dict[int, List[int]] = {}
     try:
@@ -726,20 +724,7 @@ def fetch_cfr_from_iceberg(
     conn.execute(DUCKDB_HTTPFS_INSTALL_SQL)
     
     # Configure S3 credentials for DuckDB
-    if s3_config:
-        if s3_config.access_key:
-            conn.execute(f"SET {DUCKDB_S3_ACCESS_KEY_SETTING}='{s3_config.access_key}'")
-        if s3_config.secret_key:
-            conn.execute(f"SET {DUCKDB_S3_SECRET_KEY_SETTING}='{s3_config.secret_key}'")
-        if s3_config.endpoint_url:
-            endpoint = s3_config.endpoint_url.replace(URL_HTTP_PREFIX, "").replace(
-                URL_HTTPS_PREFIX, ""
-            )
-            conn.execute(f"SET {DUCKDB_S3_ENDPOINT_SETTING}='{endpoint}'")
-            conn.execute(f"SET {DUCKDB_S3_USE_SSL_SETTING}=false")
-            conn.execute(
-                f"SET {DUCKDB_S3_URL_STYLE_SETTING}='{DUCKDB_S3_URL_STYLE_PATH}'"
-            )
+    _configure_duckdb_s3(conn, s3_config)
     
     files_str = ", ".join(f"'{f}'" for f in files)
     query = _build_cfr_duckdb_query(

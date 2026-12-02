@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "client.h"
 #include "logger.hpp"
@@ -44,8 +46,7 @@ int main(int argc, char **argv) {
       << "Built without CUDA — LOCAL_IPC and GPU receive buffers disabled";
 #endif
 
-  DigitalTwinClient client(
-      grpc::CreateChannel(server_address, grpc::InsecureChannelCredentials()));
+  DigitalTwinClient client(CreateDigitalTwinChannel(server_address));
 
   // Start streaming server logs to a local file (non-blocking)
   client.StartServerLogStreaming("dt_server.log", "INFO");
@@ -209,6 +210,7 @@ int main(int argc, char **argv) {
     cir_ue_indices_per_ru = {{0}};
   }
   bool cir_is_full_antenna_pair = false;
+  bool write_cir_angles = true;
 
   LOG(INFO) << "\n📡 CIR Configuration (single time step):";
   LOG(INFO) << "  RU indices: " << cir_ru_indices.size() << " RUs";
@@ -216,12 +218,15 @@ int main(int argc, char **argv) {
             << (cir_is_full_antenna_pair ? "true" : "false");
 
   // Step 1: Allocate CIR batch memory using broadcast style
+  // A trailing allow_host_resident_results = true would let the server place
+  // these buffers in host-resident memory instead of refusing an allocation
+  // that does not fit the device (slower to read).
   LOG(INFO) << "\nStep 1: Allocating CIR batch memory (broadcast style)...";
   DigitalTwinClient::CIRBatchAllocation cir_allocation;
 
-  if (client.AllocateCIRResultsMemory(cir_ru_indices, cir_ue_indices_per_ru,
-                                      cir_is_full_antenna_pair,
-                                      cir_allocation)) {
+  if (client.AllocateCIRResultsMemory(
+          cir_ru_indices, cir_ue_indices_per_ru, write_cir_angles,
+          cir_is_full_antenna_pair, cir_allocation)) {
 
     LOG(INFO) << "✅ Allocated CIR batch memory for "
               << cir_allocation.num_time_steps << " time steps";
@@ -303,9 +308,9 @@ int main(int argc, char **argv) {
 
     DigitalTwinClient::CIRBatchAllocation cir_allocation2;
 
-    if (client.AllocateCIRResultsMemory(ru_indices_per_ts, ue_indices_per_ts,
-                                        cir_is_full_antenna_pair,
-                                        cir_allocation2)) {
+    if (client.AllocateCIRResultsMemory(
+            ru_indices_per_ts, ue_indices_per_ts, write_cir_angles,
+            cir_is_full_antenna_pair, cir_allocation2)) {
       LOG(INFO) << "✅ Per-time-step style allocation successful";
       LOG(INFO) << "  Allocated for " << cir_allocation2.num_time_steps
                 << " time steps";

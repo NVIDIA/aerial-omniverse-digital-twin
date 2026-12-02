@@ -1,0 +1,17 @@
+{
+    "name": "street_tree",
+    "type": "vegetation",
+    "geometry": {
+      "asset": "street_tree.usda"
+    },
+    "rf_properties": {
+      "aerial_rf_mesh": true,
+      "aerial_rf_diffuse": true,
+      "aerial_rf_ds": 4,
+      "aerial_rf_transmission": true
+    },
+    "materials": {
+      "material_tag": [0]
+    }
+  }
+  

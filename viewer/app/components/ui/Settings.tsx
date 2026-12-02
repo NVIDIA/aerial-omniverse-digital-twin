@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef, useCallback } from "react";
-import { MinIOSettings } from "./MinIOSettings";
+import React, { useState, useCallback } from "react";
+import { S3Settings } from "./S3Settings";
 import {
   getCesiumIonToken,
   setCesiumIonToken,
@@ -15,12 +15,6 @@ import {
 } from "./tools/MeasureOffsetTool";
 
 export const Settings: React.FC = () => {
-  const isInitialMount = useRef(true);
-
-  React.useEffect(() => {
-    isInitialMount.current = false;
-  }, []);
-
   return (
     <div className="px-4">
       <div className="py-2">
@@ -32,7 +26,7 @@ export const Settings: React.FC = () => {
 
       <div className="border-t border-gray-700 my-3"></div>
 
-      <MinIOSettings shouldAutoConnect={isInitialMount.current} />
+      <S3Settings />
 
       <div className="border-t border-gray-700 my-3"></div>
 

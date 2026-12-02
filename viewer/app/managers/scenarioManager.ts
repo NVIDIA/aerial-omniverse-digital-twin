@@ -183,11 +183,13 @@ export class ScenarioManager {
       this.latestParams = params;
 
       // Preserve ray visualization params from the store so "Load database" does not reset
-      // the user's choices for sparsity, max visible paths, or dynamic range.
+      // the user's choices for sparsity, max visible paths, dynamic range, or
+      // the playback ray share.
       const current = useViewerStore.getState().scenarioParams;
       params.raysSparsity = current.raysSparsity;
       params.maxVisibleRayPaths = current.maxVisibleRayPaths;
       params.maxDynamicRangeDB = current.maxDynamicRangeDB;
+      params.rayDisplayPercent = current.rayDisplayPercent;
 
       const { updateScenarioParams } = useViewerStore.getState();
       updateScenarioParams(params);

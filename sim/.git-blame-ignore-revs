@@ -1,0 +1,11 @@
+# Copyright changes on April 16, 2024
+86d4193813d80d97bc6c2cc3a2551930eb30671f
+# Line ending changes on April 16, 2024
+9aea862c2693b462e4576b9ba9b2480cf250bd5d
+# Copyright changes on April 17, 2025
+009c6186b41af08d0318a26183268152cde82323
+72da1947c1a80b580218ab54bf99022ce0be65f0
+# clang format app/ src/ src_ml/ src_be/ src_mm/ source/ tests/ examples/ include/
+0610fa92b46a66735d4cffccb2ab3788bcc434da
+0825c04dde47d275599dbaa8cd947adfab63049c
+# Additional formatting here (smaller compared to the prev)

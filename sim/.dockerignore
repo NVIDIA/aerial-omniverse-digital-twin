@@ -1,0 +1,16 @@
+# Build context filter for Dockerfile.runtime (bakes source tree into builder
+# stage to compile the aodt wheel — no host build directory required).
+# Dockerfile.ci uses ci/Dockerfile.ci.dockerignore (per-Dockerfile ignore, BuildKit).
+
+# Heavy build/cache directories
+build/
+build.*/
+logs/
+__pycache__/
+*.pyc
+.git/
+
+# Local dev files
+*.egg-info/
+.pytest_cache/
+.mypy_cache/

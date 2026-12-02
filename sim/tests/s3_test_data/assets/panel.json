@@ -1,0 +1,67 @@
+{
+  "id": {
+    "displayName": "Panel ID",
+    "doc": "The id of the antenna panel.",
+    "value": 0
+  },
+  "antenna_names": {
+    "displayName": "Antenna Names",
+    "doc": "The antenna element names in the panel.",
+    "value": [
+      "halfwave_dipole",
+      "halfwave_dipole",
+      "halfwave_dipole",
+      "halfwave_dipole"
+    ]
+  },
+  "dual_polarized": {
+    "displayName": "Dual Polarized",
+    "doc": "Whether the panel is dual polarized.",
+    "value": true
+  },
+  "reference_freq_mhz": {
+    "displayName": "Reference Frequency (MHz)",
+    "doc": "The reference frequency (MHz) of the panel.",
+    "value": 3600.0
+  },
+  "antenna_spacing_horz_mm": {
+    "displayName": "Horizontal Spacing (mm)",
+    "doc": "The horizontal spacing (mm) between antenna elements.",
+    "value": 46.0
+  },
+  "antenna_spacing_vert_mm": {
+    "displayName": "Vertical Spacing (mm)",
+    "doc": "The vertical spacing (mm) between antenna elements.",
+    "value": 46.0
+  },
+  "num_loc_antenna_horz": {
+    "displayName": "Num Horizontal Elements",
+    "doc": "The number of horizontal antenna elements in the panel.",
+    "value": 1
+  },
+  "num_loc_antenna_vert": {
+    "displayName": "Num Vertical Elements",
+    "doc": "The number of vertical antenna elements in the panel.",
+    "value": 2
+  },
+  "antenna_roll_angle_first_polz_degree": {
+    "displayName": "Roll First Pol Element (degrees)",
+    "doc": "The roll angle (degrees) of the first polarization element.",
+    "value": 0.0
+  },
+  "antenna_roll_angle_second_polz_degree": {
+    "displayName": "Roll Second Pol Element (degrees)",
+    "doc": "The roll angle (degrees) of the second polarization element.",
+    "value": 90.0
+  },
+  "thetas": {
+    "displayName": "Thetas",
+    "doc": "The theta values (radians) for the antenna pattern.",
+    "value": []
+  },
+  "phis": {
+    "displayName": "Phis",
+    "doc": "The phi values (radians) for the antenna pattern.",
+    "value": []
+  }
+}

@@ -8,7 +8,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { UserEquipmentManager } from "./userEquipmentManager";
-import type { UserEquipment } from "@/types";
+import type { UserEquipment, Waypoint } from "@/types";
 
 // Mock dependencies
 vi.mock("./dataLoader", () => ({
@@ -16,7 +16,7 @@ vi.mock("./dataLoader", () => ({
 }));
 
 vi.mock("@/services/database", () => ({
-  minioClient: {
+  s3Client: {
     hasCatalog: () => false,
     getCurrentDatabase: () => "",
     getTablesFromCatalog: vi.fn(async () => []),
@@ -71,6 +71,64 @@ describe("UserEquipmentManager", () => {
       manager.setAll(ueMap);
 
       expect(manager.get(1)).toEqual(ue);
+    });
+  });
+
+  describe("isProcedural", () => {
+    it("is true only for a known UE that is not manual", () => {
+      const base: UserEquipment = {
+        id: 1,
+        isManual: false,
+        isManualMobility: false,
+        isIndoorMobility: false,
+        radiatedPower: 20,
+        height: 1.5,
+        mechTilt: 0,
+        panel: [0],
+        positions: [],
+        waypoints: [],
+      };
+      manager.setAll(
+        new Map([
+          [1, base],
+          [2, { ...base, id: 2, isManual: true }],
+        ]),
+      );
+
+      expect(manager.isProcedural(1)).toBe(true);
+      expect(manager.isProcedural(2)).toBe(false);
+      expect(manager.isProcedural(999)).toBe(false);
+    });
+  });
+
+  describe("canDrag", () => {
+    it("is true only for a known outdoor manual UE", () => {
+      const base: UserEquipment = {
+        id: 1,
+        isManual: true,
+        isManualMobility: true,
+        isIndoorMobility: false,
+        radiatedPower: 20,
+        height: 1.5,
+        mechTilt: 0,
+        panel: [0],
+        positions: [],
+        waypoints: [],
+      };
+      manager.setAll(
+        new Map([
+          [1, base],
+          [2, { ...base, id: 2, isManual: false }],
+          [3, { ...base, id: 3, isIndoorMobility: true }],
+          [4, { ...base, id: 4, isManual: false, isIndoorMobility: true }],
+        ]),
+      );
+
+      expect(manager.canDrag(1)).toBe(true);
+      expect(manager.canDrag(2)).toBe(false);
+      expect(manager.canDrag(3)).toBe(false);
+      expect(manager.canDrag(4)).toBe(false);
+      expect(manager.canDrag(999)).toBe(false);
     });
   });
 
@@ -192,6 +250,107 @@ describe("UserEquipmentManager", () => {
       manager.update(999, { height: 2.0 });
 
       expect(callback).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("waypoint edits", () => {
+    const waypoint = (id: number, lon: number): Waypoint => ({
+      id,
+      position: {
+        cartographic: { longitude: lon, latitude: 0, height: 0 } as any,
+        terrainHeight: 10,
+      },
+      speed: 1.5,
+      stop: 0,
+      azimuth_offset: 0,
+      arrival_time: -1,
+    });
+    const simulated = (): UserEquipment => ({
+      id: 1,
+      isManual: true,
+      isManualMobility: false,
+      isIndoorMobility: false,
+      radiatedPower: 20,
+      height: 1.5,
+      mechTilt: 0,
+      panel: [0],
+      positions: [
+        {
+          timeIdx: 0,
+          position: {
+            cartographic: { longitude: 0, latitude: 0, height: 10 } as any,
+            terrainHeight: 0,
+          },
+        },
+      ],
+      waypoints: [waypoint(0, 0)],
+    });
+
+    it("adding a waypoint drops the simulated route and makes mobility manual", () => {
+      manager.add(simulated());
+
+      manager.addWaypoint(1, waypoint(1, 0.001));
+
+      const ue = manager.get(1)!;
+      expect(ue.waypoints).toHaveLength(2);
+      expect(ue.positions).toEqual([]);
+      expect(ue.isManualMobility).toBe(true);
+    });
+
+    it("replacing the waypoints drops the simulated route", () => {
+      manager.add(simulated());
+
+      manager.setWaypoints(1, [waypoint(0, 0), waypoint(1, 0.001)]);
+
+      expect(manager.get(1)!.positions).toEqual([]);
+      expect(manager.get(1)!.isManualMobility).toBe(true);
+    });
+
+    it("editing a waypoint drops the simulated route", () => {
+      manager.add(simulated());
+
+      manager.updateWaypoint(1, 0, { speed: 3 });
+
+      const ue = manager.get(1)!;
+      expect(ue.waypoints[0].speed).toBe(3);
+      expect(ue.positions).toEqual([]);
+    });
+
+    it("removing the last waypoint leaves a UE whose mobility is not manual", () => {
+      manager.add(simulated());
+
+      manager.removeWaypoint(1, 0);
+
+      const ue = manager.get(1)!;
+      expect(ue.waypoints).toEqual([]);
+      expect(ue.isManualMobility).toBe(false);
+    });
+
+    it("leaves a procedural UE's generated route and status alone", () => {
+      const procedural = { ...simulated(), isManual: false };
+      manager.add(procedural);
+      const callback = vi.fn();
+      manager.subscribe(callback);
+
+      manager.addWaypoint(1, waypoint(1, 0.001));
+      manager.setWaypoints(1, [waypoint(0, 0.5)]);
+      manager.updateWaypoint(1, 0, { speed: 3 });
+      manager.removeWaypoint(1, 0);
+
+      expect(manager.get(1)).toBe(procedural);
+      expect(callback).not.toHaveBeenCalled();
+    });
+
+    it("a plain update keeps the route (used by the move gizmo)", () => {
+      manager.add(simulated());
+      const moved = simulated().positions;
+
+      manager.update(1, { positions: moved, waypoints: [waypoint(0, 0.5)] });
+
+      expect(manager.get(1)!.positions).toBe(moved);
+      expect(manager.get(1)!.waypoints[0].position.cartographic.longitude).toBe(
+        0.5,
+      );
     });
   });
 

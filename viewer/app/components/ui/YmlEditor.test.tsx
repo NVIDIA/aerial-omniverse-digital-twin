@@ -111,7 +111,10 @@ describe("YmlEditor", () => {
       const fileInputs = document.querySelectorAll('input[type="file"]');
       const file = createYmlFile(VALID_YAML, "my_config.yml");
 
-      await user.upload(fileInputs[fileInputs.length - 1], file);
+      await user.upload(
+        fileInputs[fileInputs.length - 1] as HTMLInputElement,
+        file,
+      );
 
       await waitFor(() => {
         const textarea = screen.getByRole("textbox");
@@ -128,7 +131,10 @@ describe("YmlEditor", () => {
       const fileInputs = document.querySelectorAll('input[type="file"]');
       const file = createYmlFile(VALID_YAML, "saved.yml");
 
-      await user.upload(fileInputs[fileInputs.length - 1], file);
+      await user.upload(
+        fileInputs[fileInputs.length - 1] as HTMLInputElement,
+        file,
+      );
 
       await waitFor(() => {
         expect(localStorage.getItem("yml-editor-content")).toBe(VALID_YAML);
@@ -150,7 +156,10 @@ describe("YmlEditor", () => {
       const fileInputs = document.querySelectorAll('input[type="file"]');
       const file = createYmlFile(VALID_YAML);
 
-      await user.upload(fileInputs[fileInputs.length - 1], file);
+      await user.upload(
+        fileInputs[fileInputs.length - 1] as HTMLInputElement,
+        file,
+      );
 
       await waitFor(() => {
         expect(onFileChange).toHaveBeenCalledWith(true);
@@ -248,7 +257,7 @@ describe("YmlEditor", () => {
       localStorage.setItem("yml-editor-filename", "download_me.yml");
 
       // Mock URL.createObjectURL and URL.revokeObjectURL
-      const mockCreateObjectURL = vi.fn(() => "blob:mock-url");
+      const mockCreateObjectURL = vi.fn((_blob: Blob) => "blob:mock-url");
       const mockRevokeObjectURL = vi.fn();
       global.URL.createObjectURL = mockCreateObjectURL;
       global.URL.revokeObjectURL = mockRevokeObjectURL;
@@ -259,6 +268,8 @@ describe("YmlEditor", () => {
       await user.click(downloadButton);
 
       expect(mockCreateObjectURL).toHaveBeenCalledTimes(1);
+      const blob = mockCreateObjectURL.mock.calls[0][0] as Blob;
+      expect(await blob.text()).toBe(VALID_YAML);
       expect(mockRevokeObjectURL).toHaveBeenCalledTimes(1);
     });
   });

@@ -15,19 +15,19 @@ are forwarded to asim_gis only when explicitly set.
 
 import pytest
 
-import dt_client
+import aodt_client
 
 
 # ============ Default-parity tests ============
 
 
 def test_osm_task_defaults_match_gis() -> None:
-    t = dt_client.OSMTask(
+    t = aodt_client.OSMTask(
         output_folder_key="out",
         coords=(-122.34, 47.60, -122.33, 47.61),
         include_elevation=True,
     )
-    assert t.ground_source == "terrarium"
+    assert t.ground_source is None
     assert t.vegetation_source == "procedural"
     assert t.vegetation_density == pytest.approx(50.0)
     assert t.vegetation_scale_min == pytest.approx(0.8)
@@ -42,20 +42,21 @@ def test_osm_task_defaults_match_gis() -> None:
     assert t.rough is True
     assert t.include_elevation is True
     assert t.disable_interiors is False
+    assert t.disable_mobility is True
     assert t.terrain_clip_margin is None
     # terraform_config defaults to None (let asim_gis use HARMONIZE_PARAMS).
     assert t.terraform_config is None
 
 
 def test_gml_task_defaults_match_gis() -> None:
-    g = dt_client.GMLTask(
+    g = aodt_client.GMLTask(
         output_folder_key="out",
         input_files=["/tmp/a.gml"],
         epsg_in="4326",
         include_elevation=False,
     )
     assert g.epsg_out is None
-    assert g.ground_source == "terrarium"
+    assert g.ground_source is None
     assert g.vegetation_source == "procedural"
     assert g.vegetation_density == pytest.approx(50.0)
     assert g.vegetation_scale_min == pytest.approx(0.8)
@@ -68,6 +69,7 @@ def test_gml_task_defaults_match_gis() -> None:
     assert g.rough is True
     assert g.include_elevation is False
     assert g.disable_interiors is False
+    assert g.disable_mobility is True
     assert g.terrain_clip_margin is None
     assert g.terraform_config is None
 
@@ -77,12 +79,12 @@ def test_gml_task_defaults_match_gis() -> None:
 
 def test_gml_task_requires_epsg_in_and_include_elevation() -> None:
     with pytest.raises(TypeError):
-        dt_client.GMLTask(output_folder_key="out", input_files=["/tmp/a.gml"])
+        aodt_client.GMLTask(output_folder_key="out", input_files=["/tmp/a.gml"])
 
 
 def test_osm_task_requires_include_elevation() -> None:
     with pytest.raises(TypeError):
-        dt_client.OSMTask(
+        aodt_client.OSMTask(
             output_folder_key="out",
             coords=(-122.34, 47.60, -122.33, 47.61),
         )
@@ -92,7 +94,7 @@ def test_osm_task_requires_include_elevation() -> None:
 
 
 def test_nullable_fields_accept_none() -> None:
-    t = dt_client.GMLTask(
+    t = aodt_client.GMLTask(
         output_folder_key="out",
         input_files=["/tmp/a.gml"],
         epsg_in="4326",
@@ -116,7 +118,7 @@ def test_nullable_fields_accept_none() -> None:
 
 
 def test_osm_task_fields_are_writable() -> None:
-    t = dt_client.OSMTask(
+    t = aodt_client.OSMTask(
         output_folder_key="out",
         coords=(-122.34, 47.60, -122.33, 47.61),
         include_elevation=True,
@@ -130,7 +132,7 @@ def test_osm_task_fields_are_writable() -> None:
 
 
 def test_gml_task_fields_are_writable() -> None:
-    g = dt_client.GMLTask(
+    g = aodt_client.GMLTask(
         output_folder_key="out",
         input_files=["/tmp/a.gml"],
         epsg_in="4326",
@@ -146,7 +148,7 @@ def test_gml_task_fields_are_writable() -> None:
 
 
 def test_osm_task_custom_values() -> None:
-    t = dt_client.OSMTask(
+    t = aodt_client.OSMTask(
         output_folder_key="custom",
         coords=(139.7, 35.6, 139.8, 35.7),
         include_elevation=False,
@@ -160,10 +162,21 @@ def test_osm_task_custom_values() -> None:
     assert t.include_elevation is False
     assert t.vegetation_source == "procedural"
     assert t.rough is True
+    assert t.disable_mobility is True
+
+
+def test_disable_mobility_false_opts_in() -> None:
+    t = aodt_client.OSMTask(
+        output_folder_key="out",
+        coords=(-122.34, 47.60, -122.33, 47.61),
+        include_elevation=True,
+        disable_mobility=False,
+    )
+    assert t.disable_mobility is False
 
 
 def test_gml_task_custom_values() -> None:
-    g = dt_client.GMLTask(
+    g = aodt_client.GMLTask(
         output_folder_key="custom",
         input_files=["/data/a.gml", "/data/b.gml"],
         epsg_in="4326",
@@ -179,13 +192,14 @@ def test_gml_task_custom_values() -> None:
     assert len(g.input_files) == 2
     assert g.vegetation_density == pytest.approx(50.0)
     assert g.disable_interiors is False
+    assert g.disable_mobility is True
 
 
 # ============ Legacy field regression ============
 
 
 def test_legacy_prepare_map_fields_are_not_exposed() -> None:
-    t = dt_client.OSMTask(
+    t = aodt_client.OSMTask(
         output_folder_key="out",
         coords=(-122.34, 47.60, -122.33, 47.61),
         include_elevation=True,
@@ -195,7 +209,7 @@ def test_legacy_prepare_map_fields_are_not_exposed() -> None:
     assert not hasattr(t, "quantizedmesh_terrain_padding")
     assert not hasattr(t, "vegetation_seed")
 
-    g = dt_client.GMLTask(
+    g = aodt_client.GMLTask(
         output_folder_key="out",
         input_files=["/tmp/a.gml"],
         epsg_in="4326",
@@ -231,13 +245,13 @@ _TERRAFORM_FIELDS = (
 
 
 def test_terraform_config_defaults_are_all_none() -> None:
-    c = dt_client.TerraformConfig()
+    c = aodt_client.TerraformConfig()
     for f in _TERRAFORM_FIELDS:
         assert getattr(c, f) is None, f"{f} should default to None"
 
 
 def test_terraform_config_custom_values_round_trip() -> None:
-    c = dt_client.TerraformConfig(
+    c = aodt_client.TerraformConfig(
         terraform=True,
         pad_radius=100.0,
         pre_smooth_terrain=False,
@@ -261,7 +275,7 @@ def test_terraform_config_custom_values_round_trip() -> None:
 
 
 def test_terraform_config_fields_are_writable() -> None:
-    c = dt_client.TerraformConfig()
+    c = aodt_client.TerraformConfig()
     c.terraform = True
     c.pad_radius = 50.0
     c.building_base_method = "top10"
@@ -271,14 +285,14 @@ def test_terraform_config_fields_are_writable() -> None:
 
 
 def test_terraform_config_attaches_to_osm_and_gml_tasks() -> None:
-    cfg = dt_client.TerraformConfig(terraform=True, pad_radius=42.0)
-    t = dt_client.OSMTask(
+    cfg = aodt_client.TerraformConfig(terraform=True, pad_radius=42.0)
+    t = aodt_client.OSMTask(
         output_folder_key="out",
         coords=(-122.34, 47.60, -122.33, 47.61),
         include_elevation=True,
         terraform_config=cfg,
     )
-    g = dt_client.GMLTask(
+    g = aodt_client.GMLTask(
         output_folder_key="out",
         input_files=["/tmp/a.gml"],
         epsg_in="4326",
@@ -293,13 +307,13 @@ def test_terraform_config_attaches_to_osm_and_gml_tasks() -> None:
 
 
 def test_terraform_config_assignment_after_construction() -> None:
-    t = dt_client.OSMTask(
+    t = aodt_client.OSMTask(
         output_folder_key="out",
         coords=(-122.34, 47.60, -122.33, 47.61),
         include_elevation=True,
     )
     assert t.terraform_config is None
-    t.terraform_config = dt_client.TerraformConfig(terraform_smooth=True)
+    t.terraform_config = aodt_client.TerraformConfig(terraform_smooth=True)
     assert t.terraform_config is not None
     assert t.terraform_config.terraform_smooth is True
 

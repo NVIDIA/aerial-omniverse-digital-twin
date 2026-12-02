@@ -9,7 +9,6 @@
  */
 
 export * from "./useRadioUnits";
-export * from "./useDistributedUnits";
 export * from "./useRaypaths";
 export * from "./useScatterers";
 export * from "./useUserEquipments";

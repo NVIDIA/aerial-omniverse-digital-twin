@@ -6,7 +6,9 @@
 import React, { useEffect, useRef } from "react";
 import * as Cesium from "cesium";
 import { useViewerStore } from "../../store/viewerStore";
-import { isEntity } from "../../services/cesium";
+import { extractEntityId, isEntity } from "../../services/cesium";
+import { userEquipmentManager } from "~/managers/userEquipmentManager";
+import { useUserEquipments } from "../../hooks/entities/useUserEquipments";
 import { getGizmoArrowLengthWorld } from "../../utils/moveGizmo";
 import type { ObjectType } from "@/types";
 
@@ -29,15 +31,18 @@ function brighter(color: Cesium.Color, factor: number): Cesium.Color {
   );
 }
 
-/** Check if the selected object is a draggable entity (ru, du, ue) that can show the move gizmo */
+/**
+ * Check if the selected object is a draggable entity (RU or outdoor manual
+ * UE) that can show the move gizmo.
+ */
 function isDraggableEntity(obj: unknown): obj is Cesium.Entity {
   if (!obj || typeof obj === "string") return false;
   if (!isEntity(obj as ObjectType)) return false;
   const id = (obj as Cesium.Entity).id;
-  return (
-    typeof id === "string" &&
-    (id.startsWith("ru-") || id.startsWith("du-") || id.startsWith("ue-"))
-  );
+  if (typeof id !== "string") return false;
+  if (id.startsWith("ru-")) return true;
+  const ueId = extractEntityId(id, "ue");
+  return ueId != null && userEquipmentManager.canDrag(ueId);
 }
 
 function getAxisFromMatrix(
@@ -64,6 +69,9 @@ export const MoveGizmoLayer: React.FC<MoveGizmoLayerProps> = ({ viewer }) => {
   const selectedObject = useViewerStore((s) => s.selectedObject);
   const hoveredGizmoAxis = useViewerStore((s) => s.hoveredGizmoAxis);
   hoveredAxisRef.current = hoveredGizmoAxis;
+  // Whether a UE can be dragged depends on the UE manager, not the store;
+  // subscribe so the gizmo hides when the selected UE stops being draggable.
+  useUserEquipments();
 
   const showGizmo =
     moveToolEnabled &&

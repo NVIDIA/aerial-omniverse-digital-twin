@@ -38,9 +38,9 @@ describe("useRadioUnits", () => {
       position: { cartographic: {} as any, terrainHeight: 0 },
       orientation: {} as any,
       cellId: 1,
-      duId: 1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 4096,
+      subcarrierSpacingKHz: 30,
       height: 10,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -68,10 +68,12 @@ describe("useRadioUnits", () => {
     mockRadioUnitManager.getAll.mockReturnValue(initialRadioUnits);
 
     let subscriberCallback: any = null;
-    mockRadioUnitManager.subscribe.mockImplementation((callback) => {
-      subscriberCallback = callback;
-      return vi.fn();
-    });
+    mockRadioUnitManager.subscribe.mockImplementation(
+      (callback: (radioUnits: Map<number, RadioUnit>) => void) => {
+        subscriberCallback = callback;
+        return vi.fn();
+      },
+    );
 
     const { result } = renderHook(() => useRadioUnits());
 
@@ -84,9 +86,9 @@ describe("useRadioUnits", () => {
       position: { cartographic: {} as any, terrainHeight: 0 },
       orientation: {} as any,
       cellId: 1,
-      duId: 1,
-      duManualAssign: false,
       enableRays: true,
+      fftSize: 4096,
+      subcarrierSpacingKHz: 30,
       height: 10,
       mechAzimuth: 0,
       mechTilt: 0,
@@ -131,9 +133,9 @@ describe("useRadioUnits", () => {
         position: { cartographic: {} as any, terrainHeight: 0 },
         orientation: {} as any,
         cellId: i,
-        duId: i,
-        duManualAssign: false,
         enableRays: true,
+        fftSize: 4096,
+        subcarrierSpacingKHz: 30,
         height: 10,
         mechAzimuth: 0,
         mechTilt: 0,

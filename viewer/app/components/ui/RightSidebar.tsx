@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from "react";
+import React, { useState } from "react";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { useViewerStore } from "@/store/viewerStore";
 import {
   getViridisGradientCSS,
@@ -11,9 +12,11 @@ import {
   SIGNAL_MAX,
 } from "@/services/visualization";
 import { RIGHT_SIDEBAR_WIDTH_PX } from "@/constants";
+import { useRaypaths } from "@/hooks/entities/useRaypaths";
+import { raypathManager } from "~/managers/raypathManager";
+import { databaseManager } from "~/managers/databaseManager";
 import { RaypathFilterPanel } from "./RaypathFilters";
 import { RadioUnitProperties } from "./properties/RadioUnitProperties";
-import { DistributedUnitProperties } from "./properties/DistributedUnitProperties";
 import { BuildingProperties } from "./properties/BuildingProperties";
 import {
   ScattererProperties,
@@ -46,11 +49,6 @@ export const RightSidebar: React.FC = () => {
     isEntity(selectedObject) &&
     typeof selectedObject.id === "string" &&
     selectedObject.id.startsWith("ru-");
-  const isDistributedUnitSelected =
-    selectedObject != null &&
-    isEntity(selectedObject) &&
-    typeof selectedObject.id === "string" &&
-    selectedObject.id.startsWith("du-");
   const isScattererSelected =
     selectedObject != null &&
     isEntity(selectedObject) &&
@@ -223,8 +221,8 @@ export const RightSidebar: React.FC = () => {
                 <p className="text-[10px] text-gray-500 mb-1">
                   Applied on database load or refresh, not when changed.
                 </p>
-                <input
-                  type="number"
+                <NumberInput
+                  integer
                   min="0"
                   max="1000"
                   value={scenarioParams.maxVisibleRayPaths}
@@ -244,8 +242,8 @@ export const RightSidebar: React.FC = () => {
                 <p className="text-[10px] text-gray-500 mb-1">
                   Applied on database load or refresh, not when changed.
                 </p>
-                <input
-                  type="number"
+                <NumberInput
+                  integer
                   min="1"
                   max={999999999}
                   value={scenarioParams.raysSparsity}
@@ -257,6 +255,8 @@ export const RightSidebar: React.FC = () => {
                   className="w-full px-2 py-1.5 bg-gray-700 text-gray-200 text-xs rounded border border-gray-600 focus:border-[#76B900] focus:outline-none"
                 />
               </div>
+
+              <RayShareSlider />
             </div>
 
             <div className="pt-4 border-t border-gray-700">
@@ -270,8 +270,6 @@ export const RightSidebar: React.FC = () => {
             <BuildingProperties />
           ) : isRadioUnitSelected ? (
             <RadioUnitProperties />
-          ) : isDistributedUnitSelected ? (
-            <DistributedUnitProperties />
           ) : isScattererSelected || isScatterersListView ? (
             <ScattererProperties />
           ) : isUserEquipmentSelected ? (
@@ -284,6 +282,134 @@ export const RightSidebar: React.FC = () => {
 
         {activeRightTab === "Settings" && <Settings />}
       </div>
+    </div>
+  );
+};
+
+/**
+ * Share of the database's rays drawn, strongest first. A ray load pulls this
+ * share into memory; moving the slider down draws fewer of the loaded rays,
+ * moving it above the loaded share offers a reload.
+ */
+export const RayShareSlider: React.FC = () => {
+  const percent = useViewerStore((s) => s.scenarioParams.rayDisplayPercent);
+  const updateScenarioParams = useViewerStore((s) => s.updateScenarioParams);
+  // Re-render when the rays change, to read the loaded share.
+  const drawn = useRaypaths();
+  const loadedPercent = raypathManager.getLoadedPercent();
+  const cached = raypathManager.getCached().length;
+  const loadState = raypathManager.getLoadState();
+  const [reloading, setReloading] = useState(false);
+  const settled = !loadState.loading && !loadState.noRayPaths;
+  const loadFailed = settled && loadState.failed;
+  const needsReload =
+    settled &&
+    !loadState.failed &&
+    loadedPercent > 0 &&
+    percent > loadedPercent;
+
+  const reload = () => {
+    setReloading(true);
+    databaseManager
+      .loadRaypaths()
+      .catch((error: unknown) =>
+        console.warn("[RightSidebar] Ray reload failed:", error),
+      )
+      .finally(() => setReloading(false));
+  };
+
+  return (
+    <div>
+      <label
+        htmlFor="ray-display-percent"
+        className="block text-xs text-gray-300 mb-1"
+      >
+        Rays Shown: {percent}%
+      </label>
+      <p className="text-[10px] text-gray-500 mb-1">
+        Share of the database&apos;s rays drawn, strongest first. Loading the
+        database pulls only this share into memory. More rays may slow playback
+        down.
+      </p>
+      <input
+        id="ray-display-percent"
+        type="range"
+        min="1"
+        max="100"
+        value={percent}
+        onChange={(e) =>
+          updateScenarioParams({ rayDisplayPercent: parseInt(e.target.value) })
+        }
+        className="w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer"
+        style={{ accentColor: "#76B900" }}
+      />
+      <div className="flex justify-between text-xs text-gray-500 mt-0.5">
+        <span>1%</span>
+        <span>100%</span>
+      </div>
+      {loadState.loading && (
+        <p role="status" className="text-[10px] text-gray-300 mt-1">
+          Loading rays
+          {loadState.chunksTotal > 0
+            ? ` (${loadState.chunksDone} of ${loadState.chunksTotal} parts)`
+            : ""}
+          … {cached.toLocaleString()} so far.
+        </p>
+      )}
+      {loadState.noRayPaths && (
+        <p role="status" className="text-[10px] text-yellow-200 mt-1">
+          This database has no ray paths: the simulation did not export any.
+        </p>
+      )}
+      {!loadState.loading && !loadState.noRayPaths && loadedPercent > 0 && (
+        <p className="text-[10px] text-gray-500 mt-1">
+          Drawing {drawn.length.toLocaleString()} of {cached.toLocaleString()}{" "}
+          rays in memory ({loadedPercent}% of the database).
+        </p>
+      )}
+      {settled && loadState.truncated && (
+        <p role="status" className="text-[10px] text-yellow-200 mt-1">
+          The database has more rays than the viewer reads in one load, so fewer
+          than {loadedPercent}% of them are in memory.
+        </p>
+      )}
+      {loadFailed && (
+        <div
+          role="alert"
+          className="mt-2 flex items-center justify-between gap-2 rounded border border-red-700 bg-red-900/30 px-2 py-1.5"
+        >
+          <span className="text-[11px] text-red-200">
+            Some rays failed to load.
+          </span>
+          <button
+            type="button"
+            onClick={reload}
+            disabled={reloading}
+            className="shrink-0 rounded bg-[#76B900] px-2 py-1 text-[11px] font-medium text-black disabled:opacity-50"
+          >
+            {reloading ? "Reloading…" : "Retry"}
+          </button>
+        </div>
+      )}
+      {needsReload && (
+        <div
+          role="status"
+          className="mt-2 flex items-center justify-between gap-2 rounded border border-yellow-700 bg-yellow-900/30 px-2 py-1.5"
+        >
+          <span className="text-[11px] text-yellow-200">
+            Only {loadedPercent}% of the rays are in memory. Reload to show{" "}
+            {percent}%.
+          </span>
+          <button
+            type="button"
+            onClick={reload}
+            disabled={reloading}
+            className="shrink-0 rounded bg-[#76B900] px-2 py-1 text-[11px] font-medium text-black disabled:opacity-50"
+          >
+            {reloading ? "Reloading…" : "Reload rays"}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,0 +1,15 @@
+{
+  "name": "car_small",
+  "type": "vehicle",
+  "geometry": {
+    "asset": "car.glb"
+  },
+  "rf_properties": {
+    "aerial_rf_mesh": true,
+    "aerial_rf_diffuse": true,
+    "aerial_rf_ds": 0.4
+  },
+  "materials": {
+    "material_tag": [14]
+  }
+}

@@ -13,10 +13,16 @@ import {
 import { loadBaseLayerId } from "@/store/utils/localStorage";
 import { useViewerStore } from "@/store/viewerStore";
 import {
-  createMinioProxyResource,
-  readMinioProxySettingsFromStorage,
-  shouldProxyTileUrlToMinio,
-} from "@/utils/minioProxyResource";
+  parseSceneImageryMetadata,
+  sceneImageryMetadataUrl,
+  sceneImageryTileTemplate,
+  type SceneImageryMetadata,
+} from "@/utils/sceneImagery";
+import {
+  createS3ProxyResource,
+  readS3ProxySettingsFromStorage,
+  shouldProxyTileUrlToS3,
+} from "@/utils/s3ProxyResource";
 
 interface CesiumViewerOptions {
   isClient: boolean;
@@ -30,17 +36,6 @@ interface CesiumViewerOptions {
  */
 const createImageryProvider = (Cesium: any, config: BaseLayerConfig): any => {
   switch (config.type) {
-    case "wmts":
-      return new Cesium.WebMapTileServiceImageryProvider({
-        url: config.url,
-        layer: config.layer,
-        style: config.style,
-        format: config.format,
-        tileMatrixSetID: config.tileMatrixSetID,
-        credit: config.credit,
-        maximumLevel: config.maximumLevel,
-      });
-
     case "url":
       return new Cesium.UrlTemplateImageryProvider({
         url: config.url,
@@ -60,14 +55,10 @@ const createImageryProvider = (Cesium: any, config: BaseLayerConfig): any => {
       return Cesium.IonImageryProvider.fromAssetId(config.ionAssetId);
 
     default:
-      // Fallback to default Sentinel-2
+      // Fallback to the default base layer (OpenStreetMap)
       const defaultConfig = getBaseLayerById(DEFAULT_BASE_LAYER_ID)!;
-      return new Cesium.WebMapTileServiceImageryProvider({
+      return new Cesium.OpenStreetMapImageryProvider({
         url: defaultConfig.url,
-        layer: defaultConfig.layer,
-        style: defaultConfig.style,
-        format: defaultConfig.format,
-        tileMatrixSetID: defaultConfig.tileMatrixSetID,
         credit: defaultConfig.credit,
         maximumLevel: defaultConfig.maximumLevel,
       });
@@ -114,13 +105,13 @@ export const changeBaseLayer = async (
 let globalViewerInstance: any = null;
 let globalViewerPromise: Promise<any> | null = null;
 
-export function resolveMinioResourceForCesium(
+export function resolveS3ResourceForCesium(
   Cesium: any,
   url: string,
 ): string | unknown {
-  const settings = readMinioProxySettingsFromStorage();
-  if (settings && shouldProxyTileUrlToMinio(url, settings)) {
-    return createMinioProxyResource(
+  const settings = readS3ProxySettingsFromStorage();
+  if (settings && shouldProxyTileUrlToS3(url, settings)) {
+    return createS3ProxyResource(
       Cesium,
       url,
       settings.accessKey,
@@ -232,27 +223,165 @@ const getOrLoadSharedHighDetailTerrain = (
   if (cached?.provider) return Promise.resolve(cached.provider);
   if (cached?.promise) return cached.promise;
 
-  const promise = (async () => {
+  // A load only writes back if its entry is still the current one: a refresh
+  // or scene switch may have deleted it and started a newer load for the same
+  // URL, and a slower, older load must not overwrite that newer result.
+  const ownsEntry = () =>
+    sharedHighDetailTerrainCache.get(terrainUrl)?.promise === promise;
+  const promise: Promise<any> = (async () => {
     try {
       const provider = await Cesium.CesiumTerrainProvider.fromUrl(
-        resolveMinioResourceForCesium(Cesium, terrainUrl),
+        resolveS3ResourceForCesium(Cesium, terrainUrl),
         {
           requestVertexNormals: false,
           requestWaterMask: false,
         },
       );
-      sharedHighDetailTerrainCache.set(terrainUrl, { provider, promise: null });
+      if (ownsEntry()) {
+        sharedHighDetailTerrainCache.set(terrainUrl, {
+          provider,
+          promise: null,
+        });
+      }
       return provider;
     } catch {
       // Don't poison the cache: clear the in-flight entry so future calls
       // can retry fromUrl() if the server recovers.
-      sharedHighDetailTerrainCache.delete(terrainUrl);
+      if (ownsEntry()) {
+        sharedHighDetailTerrainCache.delete(terrainUrl);
+      }
       return getSharedEllipsoidProvider(Cesium);
     }
   })();
   sharedHighDetailTerrainCache.set(terrainUrl, { provider: null, promise });
   return promise;
 };
+
+let vizImageryUnsubscribe: (() => void) | null = null;
+
+/**
+ * Keeps a per-scene imagery overlay (ortho texture tiles served at
+ * `${vizBaseUrl}imagery/`) in sync with the store. The overlay is its own
+ * ImageryLayer above the basemap — toggleable via sceneImageryVisible and
+ * credited from the scene's imagery.json — and is rebuilt whenever the
+ * scene URL changes or a tile refresh is requested.
+ */
+function setupVizImagerySubscription(viewer: any, Cesium: any): void {
+  if (vizImageryUnsubscribe) {
+    vizImageryUnsubscribe();
+    vizImageryUnsubscribe = null;
+  }
+
+  let requestId = 0;
+  let currentLayer: any = null;
+
+  const removeLayer = () => {
+    if (!currentLayer) return;
+    try {
+      if (viewer && !viewer.isDestroyed()) {
+        viewer.imageryLayers.remove(currentLayer, true);
+        viewer.scene.requestRender();
+      }
+    } catch {
+      // viewer may be mid-teardown
+    }
+    currentLayer = null;
+  };
+
+  const applyImagery = async (id: number) => {
+    const vizBaseUrl = useViewerStore.getState().vizBaseUrl;
+    removeLayer();
+    if (!vizBaseUrl) {
+      useViewerStore.getState().setSceneImageryStatus("none");
+      return;
+    }
+
+    let meta: SceneImageryMetadata | null = null;
+    try {
+      // Resource.fetchJson always constructs a new Resource, which drops an
+      // S3 proxy resource and requests the bucket directly.
+      const source: any = resolveS3ResourceForCesium(
+        Cesium,
+        sceneImageryMetadataUrl(vizBaseUrl),
+      );
+      const raw =
+        source && typeof source.fetchJson === "function"
+          ? await source.fetchJson()
+          : await Cesium.Resource.fetchJson(source);
+      meta = parseSceneImageryMetadata(raw);
+    } catch {
+      // No imagery.json — the scene simply ships no imagery overlay.
+      meta = null;
+    }
+
+    if (id !== requestId || !viewer || viewer.isDestroyed()) return;
+    if (!meta) {
+      useViewerStore.getState().setSceneImageryStatus("none");
+      return;
+    }
+
+    try {
+      const provider = new Cesium.UrlTemplateImageryProvider({
+        url: resolveS3ResourceForCesium(
+          Cesium,
+          sceneImageryTileTemplate(vizBaseUrl, meta),
+        ),
+        rectangle: Cesium.Rectangle.fromDegrees(
+          meta.bounds[0],
+          meta.bounds[1],
+          meta.bounds[2],
+          meta.bounds[3],
+        ),
+        minimumLevel: meta.minzoom,
+        maximumLevel: meta.maxzoom,
+        credit: meta.credit,
+      });
+      // No index: the overlay goes on top of the basemap (index 0), where
+      // changeBaseLayer's remove/insert at index 0 leaves it untouched.
+      const layer = viewer.imageryLayers.addImageryProvider(provider);
+      layer._aodtSceneImagery = true;
+      layer.show = useViewerStore.getState().sceneImageryVisible;
+      currentLayer = layer;
+      useViewerStore.getState().setSceneImageryStatus("available", meta.credit);
+      viewer.scene.requestRender();
+    } catch (error) {
+      console.warn(
+        "[CesiumViewer] Failed to add scene imagery overlay:",
+        error,
+      );
+      useViewerStore.getState().setSceneImageryStatus("none");
+    }
+  };
+
+  let prevVizBase = useViewerStore.getState().vizBaseUrl;
+  let prevRefreshCounter = useViewerStore.getState().tileRefreshCounter;
+  let prevVisible = useViewerStore.getState().sceneImageryVisible;
+  const storeUnsubscribe = useViewerStore.subscribe((state) => {
+    if (state.sceneImageryVisible !== prevVisible) {
+      prevVisible = state.sceneImageryVisible;
+      if (currentLayer && viewer && !viewer.isDestroyed()) {
+        currentLayer.show = state.sceneImageryVisible;
+        viewer.scene.requestRender();
+      }
+    }
+    const vizChanged = state.vizBaseUrl !== prevVizBase;
+    const refreshRequested = state.tileRefreshCounter !== prevRefreshCounter;
+    if (!vizChanged && !refreshRequested) return;
+    prevVizBase = state.vizBaseUrl;
+    prevRefreshCounter = state.tileRefreshCounter;
+    if (!viewer || viewer.isDestroyed()) return;
+    applyImagery(++requestId);
+  });
+
+  applyImagery(++requestId);
+
+  vizImageryUnsubscribe = () => {
+    storeUnsubscribe();
+    // Invalidate in-flight applies so a stale fetch can't re-add a layer.
+    ++requestId;
+    removeLayer();
+  };
+}
 
 let vizTerrainUnsubscribe: (() => void) | null = null;
 function setupVizTerrainSubscription(viewer: any, Cesium: any): void {
@@ -471,10 +600,17 @@ function setupVizTerrainSubscription(viewer: any, Cesium: any): void {
   const initialId = ++requestId;
   applyTerrain(initialId);
 
+  // A manual 3D-tiles refresh (tileRefreshCounter) must also drop the cached
+  // provider: it holds the layer.json of the map as it was first loaded, so a
+  // map regenerated at the same URL would keep its old terrain until reload.
+  let prevRefreshCounter = useViewerStore.getState().tileRefreshCounter;
   const storeUnsubscribe = useViewerStore.subscribe((state) => {
-    if (state.vizBaseUrl === prevVizBase) return;
+    const vizChanged = state.vizBaseUrl !== prevVizBase;
+    const refreshRequested = state.tileRefreshCounter !== prevRefreshCounter;
+    if (!vizChanged && !refreshRequested) return;
     const oldUrl = prevVizBase ? `${prevVizBase}terrain/` : null;
     prevVizBase = state.vizBaseUrl;
+    prevRefreshCounter = state.tileRefreshCounter;
     if (!viewer || viewer.isDestroyed()) return;
     if (oldUrl) {
       sharedHighDetailTerrainCache.delete(oldUrl);
@@ -520,6 +656,14 @@ export const useCesiumViewer = ({
   const keepAliveIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const mountedRef = useRef(true);
   const hasCalledReadyRef = useRef(false);
+  // Callers pass fresh closures each render. The init effect must not depend
+  // on them: a ready callback writes the viewer into the store, that
+  // re-renders the caller, and a new callback identity would re-run this
+  // effect and call the ready callback again.
+  const onViewerReadyRef = useRef(onViewerReady);
+  const onErrorRef = useRef(onError);
+  onViewerReadyRef.current = onViewerReady;
+  onErrorRef.current = onError;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -532,10 +676,11 @@ export const useCesiumViewer = ({
     if (globalViewerInstance && !globalViewerInstance.isDestroyed()) {
       viewerRef.current = globalViewerInstance;
       setupVizTerrainSubscription(globalViewerInstance, window.Cesium);
+      setupVizImagerySubscription(globalViewerInstance, window.Cesium);
       // Only call onViewerReady once per component mount
       if (!hasCalledReadyRef.current) {
         hasCalledReadyRef.current = true;
-        onViewerReady(globalViewerInstance);
+        onViewerReadyRef.current(globalViewerInstance);
       }
       return;
     }
@@ -551,13 +696,13 @@ export const useCesiumViewer = ({
             // Only call onViewerReady once per component mount
             if (!hasCalledReadyRef.current) {
               hasCalledReadyRef.current = true;
-              onViewerReady(viewer);
+              onViewerReadyRef.current(viewer);
             }
           }
         })
         .catch((error) => {
           if (mountedRef.current) {
-            onError(
+            onErrorRef.current(
               error instanceof Error
                 ? error.message
                 : "Failed to initialize viewer.",
@@ -666,6 +811,12 @@ export const useCesiumViewer = ({
 
         const retryImageryProvider = async (imageryLayer: any) => {
           if (!viewer || viewer.isDestroyed()) return;
+
+          // The scene imagery overlay is not a basemap: recreating it from
+          // the base-layer config would replace the ortho with a second
+          // basemap. Its own subscription rebuilds it on scene change or a
+          // manual tile refresh.
+          if (imageryLayer._aodtSceneImagery) return;
 
           try {
             const layers = viewer.imageryLayers;
@@ -786,10 +937,11 @@ export const useCesiumViewer = ({
         viewerRef.current = viewer;
         globalViewerInstance = viewer;
         setupVizTerrainSubscription(viewer, Cesium);
+        setupVizImagerySubscription(viewer, Cesium);
 
         if (!hasCalledReadyRef.current) {
           hasCalledReadyRef.current = true;
-          onViewerReady(viewer);
+          onViewerReadyRef.current(viewer);
         }
 
         cleanupDoneRef.current = false;
@@ -813,7 +965,7 @@ export const useCesiumViewer = ({
             errorMessage =
               "WebGL initialization failed. This usually happens after multiple page reloads. Please close and reopen your browser, then try again.";
           }
-          onError(errorMessage);
+          onErrorRef.current(errorMessage);
         }
 
         throw error;
@@ -855,7 +1007,7 @@ export const useCesiumViewer = ({
       viewerRef.current = null;
       initializingRef.current = false;
     };
-  }, [isClient, containerRef, onViewerReady, onError]);
+  }, [isClient, containerRef]);
 
   return viewerRef.current;
 };

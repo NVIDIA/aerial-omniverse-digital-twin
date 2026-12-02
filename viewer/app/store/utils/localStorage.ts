@@ -61,6 +61,7 @@ const LAYER_VISIBILITY_KEY = "layer_visibility";
 interface LayerVisibilityState {
   rayPathsVisible: boolean;
   tilesetsVisible: boolean;
+  sceneImageryVisible?: boolean;
 }
 
 export const saveLayerVisibility = (visibility: LayerVisibilityState) => {
@@ -159,6 +160,7 @@ export interface ScenarioRayVisualizationState {
   raysSparsity: number;
   maxVisibleRayPaths: number;
   maxDynamicRangeDB: number;
+  rayDisplayPercent: number;
 }
 
 export const saveScenarioRayVisualization = (
@@ -173,6 +175,7 @@ export const saveScenarioRayVisualization = (
         raysSparsity: params.raysSparsity,
         maxVisibleRayPaths: params.maxVisibleRayPaths,
         maxDynamicRangeDB: params.maxDynamicRangeDB,
+        rayDisplayPercent: params.rayDisplayPercent,
       }),
     );
   } catch (error) {
@@ -210,6 +213,13 @@ export const loadScenarioRayVisualization =
             parsed.maxDynamicRangeDB >= 0
           ) {
             out.maxDynamicRangeDB = parsed.maxDynamicRangeDB;
+          }
+          if (
+            Number.isInteger(parsed.rayDisplayPercent) &&
+            parsed.rayDisplayPercent >= 1 &&
+            parsed.rayDisplayPercent <= 100
+          ) {
+            out.rayDisplayPercent = parsed.rayDisplayPercent;
           }
           return Object.keys(out).length > 0 ? out : null;
         }

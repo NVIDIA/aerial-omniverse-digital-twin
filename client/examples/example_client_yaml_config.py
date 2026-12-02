@@ -29,20 +29,35 @@ if not logging.getLogger().hasHandlers():
     logging.basicConfig(level=logging.INFO)
 
 try:
-    from _config import (
-        SimConfig,
-        SimMode,          # EM, RAN
-        DBTable,          # CIRS, CFRS, RAYPATHS, TELEMETRY
-        Panel,
-        Nodes,
-        DiffusionModel,   # LAMBERTIAN, DIRECTIONAL
-        AntennaElement,   # Isotropic, InfinitesimalDipole, HalfwaveDipole,
-                          # RecMicrostripPatch, ThreeGPP38901, PolarizedIsotropic
-        Position,
-        S3Config,
-        GeoTargets,       # BLDG, VEG
-        GPXSource,        # GPX source configuration for UE mobility
-    )
+    try:
+        from aodt_client.config import (  # installed package (pip / cmake --install)
+            SimConfig,
+            SimMode,          # EM
+            DBTable,          # CIRS, CFRS, RAYPATHS
+            Panel,
+            Nodes,
+            DiffusionModel,   # LAMBERTIAN, DIRECTIONAL
+            AntennaElement,   # Isotropic, InfinitesimalDipole, HalfwaveDipole,
+                              # RecMicrostripPatch, ThreeGPP38901, PolarizedIsotropic
+            Position,
+            S3Config,
+            GeoTargets,       # BLDG, VEG
+            GPXSource,        # GPX source configuration for UE mobility
+        )
+    except ImportError:
+        from _config import (  # development build via PYTHONPATH
+            SimConfig,
+            SimMode,
+            DBTable,
+            Panel,
+            Nodes,
+            DiffusionModel,
+            AntennaElement,
+            Position,
+            S3Config,
+            GeoTargets,
+            GPXSource,
+        )
     from omegaconf import OmegaConf
 except ImportError as e:
     logging.error(f"Import error: {e}")
@@ -57,6 +72,9 @@ class S3Args:
     s3_provider: str = ""
     s3_access_key: str = ""
     s3_secret_key: str = ""
+    # Region for S3 access. For a Glue catalog this is also the region the
+    # Iceberg database is registered in, so the viewer must query the same one.
+    s3_region: str = "us-east-1"
 
 
 @dataclass
@@ -73,6 +91,7 @@ def gen_example_yaml_string(
     sim_id: str = "test_dt_db",
     output_file: str = "",
     iceberg: Optional[IcebergArgs] = None,
+    persist_result_tables: bool = False,
 ) -> Tuple[str, int]:
     """Generate example YAML string and return it and exit code.
 
@@ -84,6 +103,9 @@ def gen_example_yaml_string(
         iceberg: Iceberg catalog settings for parquet export (optional).
         sim_id: Simulation ID (used as DB name and identifier).
         output_file: Output file path. Empty = return YAML string.
+        persist_result_tables: If True, opt in CIR/CFR/raypath ClickHouse
+            writes. If False (default), emit opt_in_tables: [] for GPU-only
+            sessions.
 
     Returns:
         Tuple[str, int]: YAML string and exit code (0 for success, -1 for error)
@@ -93,7 +115,6 @@ def gen_example_yaml_string(
     # =================================================================
     logging.info(f"Creating SimConfig from {asset_config}...")
     config = SimConfig(scene, SimMode.EM, asset_config)
-    # config = SimConfig(scene, SimMode.RAN, asset_config)  # RAN mode
 
     # =================================================================
     # 2. Set simulation identity and DB connection
@@ -119,15 +140,16 @@ def gen_example_yaml_string(
     logging.info("Configuring simulation parameters...")
     config.set_num_batches(1)
     config.set_timeline(slots_per_batch=12, realizations_per_slot=1)
-    # config.set_timeline(duration=1.0, interval=0.1)  # Duration/Interval mode (EM only)
+    # config.set_timeline(duration=1.0, interval=0.1)  # Duration/Interval mode
     config.set_seed(10)
 
-    # Tables to persist in the DB
-    config.add_tables_to_db(DBTable.CIRS)
-    config.add_tables_to_db(DBTable.CFRS)
-    config.add_tables_to_db(DBTable.RAYPATHS)
-    # config.add_tables_to_db(DBTable.TELEMETRY)  # RAN mode only
-    # config.add_table_option("raypaths", "full")
+    # Tables to persist in the DB. Default is none (GPU-only). Pass
+    # persist_result_tables=True for full-sim / Parquet / export_results().
+    if persist_result_tables:
+        config.add_tables_to_db(DBTable.CIRS)
+        config.add_tables_to_db(DBTable.CFRS)
+        config.add_tables_to_db(DBTable.RAYPATHS)
+        # config.add_table_option("raypaths", "full")
 
     # =================================================================
     # 5. Enable Parquet export
@@ -139,6 +161,7 @@ def gen_example_yaml_string(
             endpoint_url=s3.s3_endpoint,
             access_key=s3.s3_access_key,
             secret_key=s3.s3_secret_key,
+            region=s3.s3_region,
         )
 
         # Set global S3 config (e.g. for GIS map storage)
@@ -205,35 +228,26 @@ def gen_example_yaml_string(
     # config.add_panel(extra_panel)
 
     # =================================================================
-    # 8. Create DU
-    # =================================================================
-    logging.info("Creating DU...")
-    du = Nodes.create_du(du_id=1, frequency_mhz=3600, scs_khz=30.0)
-    du.set_position(Position.cartesian(0, 0, 100))
-    # du.set_fft_size(4096)
-    # du.set_max_channel_bandwidth(100.0)
-    # du.set_num_antennas(4)  # normally auto-derived from default RU panel
-    config.add_du(du)
-
-    # =================================================================
-    # 9. Create RUs
+    # 8. Create RUs
     # =================================================================
     logging.info("Creating RUs...")
-    ru1 = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=du.id())
+    ru1 = Nodes.create_ru(ru_id=1, frequency_mhz=3600, radiated_power_dbm=43.0, fft_size=4096, scs_khz=30.0)
     ru1.set_position(Position.georef(35.66350010610868, 139.74530874157455))
     ru1.set_height(2.5)
     ru1.set_mech_azimuth(0.0)
     ru1.set_mech_tilt(0.0)
+    # ru1.set_fft_size(4096)  # default 4096
+    # ru1.set_subcarrier_spacing(30.0)  # default 30 kHz
     # ru1.assign_panel(custom_panel)  # override default panel for this RU
     config.add_ru(ru1)
 
-    ru2 = Nodes.create_ru(ru_id=2, frequency_mhz=3600, radiated_power_dbm=43.0, du_id=du.id())
+    ru2 = Nodes.create_ru(ru_id=2, frequency_mhz=3600, radiated_power_dbm=43.0)
     ru2.set_position(Position.georef(35.66286378983765, 139.74606210562007))
-    # ru2.set_position(Position.cartesian(210.7167578125, 496.0301953125)) # Cartesian based pos
+    # ru2.set_position(Position.cartesian(2.107167578125, 4.960301953125)) # Cartesian, metres
     config.add_ru(ru2)
 
     # =================================================================
-    # 10. Create UEs
+    # 9. Create UEs
     # =================================================================
     logging.info("Creating UEs...")
     ue1 = Nodes.create_ue(ue_id=1, radiated_power_dbm=26.0)
@@ -243,7 +257,6 @@ def gen_example_yaml_string(
     # ue1.add_waypoint(Position.georef(35.66376818087683, 139.7459968717682, 10.0)) # 3D waypoint
     # ue1.add_waypoint(pos, speed=1.0, pause_duration=0.0, azimuth_offset=0.0)
     # ue1.assign_panel(custom_panel)  # override default panel for this UE
-    # ue1.set_bler_target(0.1)
     # ue1.set_manual(True)
     config.add_ue(ue1)
 
@@ -258,7 +271,7 @@ def gen_example_yaml_string(
     # config.add_ues_from_gpx("path/to/route.gpx", ue_ids=[1], use_pathfinding=False)
 
     ue2 = Nodes.create_ue(ue_id=2, radiated_power_dbm=26.0)
-    ue2.add_waypoint(Position.cartesian(150.2060449, 99.5086621, 0))
+    ue2.add_waypoint(Position.cartesian(1.502060449, 0.995086621, 0))
     config.add_ue(ue2)
 
     # Post-add mutation:
@@ -272,7 +285,7 @@ def gen_example_yaml_string(
     # config.add_ues_from_gpx("path/to/route.gpx", ue_ids=[10, 11], use_pathfinding=True)
 
     # =================================================================
-    # 11. Procedural UEs and urban mobility
+    # 10. Procedural UEs and urban mobility
     # =================================================================
     logging.info("Configuring spawn zone and procedural UEs...")
     config.add_spawn_zone([
@@ -287,13 +300,13 @@ def gen_example_yaml_string(
     # config.enable_urban_mobility(vehicles=50)
 
     # =================================================================
-    # 12. Vegetation (optional)
+    # 11. Vegetation (optional)
     # =================================================================
     config.enable_vegetation()  # auto-derive GeoJSON path from scene URL
     # config.enable_vegetation("path/to/vegetation.geojson")
 
     # =================================================================
-    # 13. Material calibration (optional)
+    # 12. Material calibration (optional)
     # =================================================================
     # config.add_material_definition("path/to/definitions.json", GeoTargets.BLDG)
     # config.add_material_assignment("path/to/assignments.json", GeoTargets.BLDG)
@@ -301,7 +314,7 @@ def gen_example_yaml_string(
     # config.add_material_assignment("path/to/veg_assigns.json", GeoTargets.VEG)
 
     # =================================================================
-    # 14. Building RF attributes (optional)
+    # 13. Building RF attributes (optional)
     # =================================================================
     # config.set_bldg_exterior_attr(
     #     activate_rf=True, activate_diffraction=True, activate_diffusion=True,
@@ -314,7 +327,7 @@ def gen_example_yaml_string(
     # )
 
     # =================================================================
-    # 15. Bulk attribute updates (advanced)
+    # 14. Bulk attribute updates (advanced)
     # =================================================================
     # config.set_ues_height(height_m=1.5)              # all UEs
     # config.set_ues_height(height_m=1.5, ids=[1, 2])  # specific UEs
@@ -322,7 +335,7 @@ def gen_example_yaml_string(
     # config.set_rus_power(radiated_power_dbm=40.0)
 
     # =================================================================
-    # 16. Export as YAML
+    # 15. Export as YAML
     # =================================================================
     logging.info("Generating configuration...")
     try:
@@ -364,16 +377,18 @@ if __name__ == "__main__":
         sim_id=args.sim_id, 
         output_file=args.output_file, 
         s3=S3Args(
-            s3_endpoint="http://minio:9000",
+            s3_endpoint="http://local-s3:9000",
             s3_bucket="aerial-data",
-            s3_provider="minio",
-            s3_access_key="minioadmin",
-            s3_secret_key="minioadmin",
+            s3_provider="s3compatible",
+            s3_access_key="aodtadmin",
+            s3_secret_key="aodtadmin",
         ),
         iceberg=IcebergArgs(
             iceberg_catalog_type="rest",
             iceberg_uri="http://nessie:19120/iceberg",
-        ))     
+        ),
+        persist_result_tables=True,
+    )     
     if exit_code != 0:
         logging.error(f"Error: {yaml_string}")
         sys.exit(exit_code)

@@ -8,13 +8,14 @@ import { fetchFromDataSource } from "../../managers/dataLoader";
 import { raypathManager } from "../../managers/raypathManager";
 import { raypathLayer } from "../layers/RaypathLayer";
 import { useViewerStore } from "../../store/viewerStore";
-import { minioClient } from "@/services/database";
+import { s3Client } from "@/services/database";
 import { SIDEBAR_WIDTH, RIGHT_SIDEBAR_WIDTH } from "../../constants/ui";
 import * as Cesium from "cesium";
 import { TIMELINE_CONFIG } from "../../constants/timeline";
 import type { TimeInfo } from "@/types/simulation";
 
-const DETAIL_LOAD_DEBOUNCE_MS = 200;
+/** Wait for the ray share slider to settle before redrawing the rays. */
+const RAY_DISPLAY_DEBOUNCE_MS = 150;
 interface TimelineProps {
   database: string;
   refreshTrigger?: number;
@@ -42,7 +43,6 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [goToValue, setGoToValue] = useState<string>("");
   const [goToError, setGoToError] = useState<string | null>(null);
   const playbackIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const detailLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Get sidebar states for proper centering
   const {
@@ -51,6 +51,9 @@ export const Timeline: React.FC<TimelineProps> = ({
     rayPathsVisible,
     ymlTimeData,
   } = useViewerStore();
+  const rayDisplayPercent = useViewerStore(
+    (s) => s.scenarioParams.rayDisplayPercent,
+  );
 
   // Update raypath visibility when rayPathsVisible changes
   useEffect(() => {
@@ -105,8 +108,8 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const loadTimeInfo = async () => {
     // `isConnected` from the parent can lag (polled); avoid treating post-disconnect
-    // refresh as a failed fetch (see MinIOSettings handleDisconnect + triggerTimelineRefresh).
-    if (!minioClient.isConnected()) {
+    // refresh as a failed fetch (see S3Settings handleDisconnect + triggerTimelineRefresh).
+    if (!s3Client.isConnected()) {
       setError(null);
       setLoading(false);
       return;
@@ -116,7 +119,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     setError(null);
 
     try {
-      // Use dataLoader to fetch time-index data from MinIO / Iceberg
+      // Use dataLoader to fetch time-index data from S3 / Iceberg
       const result = await fetchFromDataSource("time_info", database);
 
       if (result.error) {
@@ -181,7 +184,6 @@ export const Timeline: React.FC<TimelineProps> = ({
   const startPlayback = () => {
     if (timeData.length === 0) return;
 
-    raypathManager.clearDetail();
     setIsPlaying(true);
 
     playbackIntervalRef.current = setInterval(() => {
@@ -261,35 +263,20 @@ export const Timeline: React.FC<TimelineProps> = ({
       if (playbackIntervalRef.current) {
         clearInterval(playbackIntervalRef.current);
       }
-      if (detailLoadTimerRef.current) {
-        clearTimeout(detailLoadTimerRef.current);
-      }
     };
   }, []);
 
-  // When stopped on a timestep, load denser rays for t ± n (debounced).
+  // Draw the chosen share of the cached rays (debounced while the slider
+  // moves). This never reloads; the Rays panel offers that when the share
+  // is above what is loaded.
   useEffect(() => {
-    if (detailLoadTimerRef.current) {
-      clearTimeout(detailLoadTimerRef.current);
-      detailLoadTimerRef.current = null;
-    }
+    const timer = setTimeout(
+      () => raypathManager.setDisplayPercent(rayDisplayPercent),
+      RAY_DISPLAY_DEBOUNCE_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [rayDisplayPercent]);
 
-    if (isPlaying || selectedTimeIdx === null || !database || !isConnected) {
-      raypathManager.clearDetail();
-      return;
-    }
-
-    detailLoadTimerRef.current = setTimeout(() => {
-      void raypathManager.loadDetailWindow(selectedTimeIdx);
-    }, DETAIL_LOAD_DEBOUNCE_MS);
-
-    return () => {
-      if (detailLoadTimerRef.current) {
-        clearTimeout(detailLoadTimerRef.current);
-        detailLoadTimerRef.current = null;
-      }
-    };
-  }, [selectedTimeIdx, isPlaying, database, isConnected]);
   // Update playback interval
   useEffect(() => {
     if (isPlaying) {

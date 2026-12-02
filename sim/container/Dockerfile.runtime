@@ -1,0 +1,214 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Minimal runtime container for running aodt.app.sim.
+# Build context is this directory (sim/), self-contained — it does not reach
+# outside sim/ for anything, including mobility/ (see the mobility_dist/
+# wheel install below).
+#
+# Build the runtime image (wheel compilation is done inside Docker — no host
+# build directory required):
+#   DEVEL_IMAGE=aodt-sim-devel:$USER ./container/build_runtime.sh
+#     (recommended — also stages the mobility wheel into mobility_dist/, see
+#     container/build_runtime.sh)
+#   ../deploy/build.sh   (builds the whole stack, sim + gis)
+
+# No default — DEVEL_IMAGE must always be passed explicitly by the caller
+# (container/build_runtime.sh and deploy/build.sh both do).
+ARG DEVEL_IMAGE
+
+# ---- Stage 1: compile the aodt wheel ----------------------------------------
+FROM ${DEVEL_IMAGE} AS builder
+USER root
+RUN chown aerial:aerial /opt/nvidia/aodt_sim
+COPY --chown=aerial:aerial . /opt/nvidia/aodt_sim/
+RUN rm -rf /opt/nvidia/aodt_sim/build
+USER aerial
+WORKDIR /opt/nvidia/aodt_sim
+RUN cmake -Bbuild -GNinja \
+      -DENABLE_CCACHE=OFF \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo && \
+    cmake --build build -t aodt_wheel_build
+
+# ---- Stage 2: pull pre-built system artifacts from the devel image ----------
+FROM ${DEVEL_IMAGE} AS devel
+
+FROM nvcr.io/nvidia/cuda:12.9.1-runtime-ubuntu24.04
+
+# Copy large pre-built assets from the devel image
+COPY --from=devel /usr/share/sumo                        /usr/share/sumo
+COPY --from=devel /opt/usd                               /opt/usd
+# Copy UCX built from source with CUDA support (apt packages lack CUDA transports)
+COPY --from=devel /usr/lib/libuc*.so*  /usr/lib/
+COPY --from=devel /usr/lib/ucx         /usr/lib/ucx
+# Copy emsolver shared library (built from source; needed by _database and _emsolver extensions)
+COPY external/aerial_emsolver_api/ /tmp/emsolver_api/
+RUN case "$(uname -m)" in \
+      x86_64)  cp /tmp/emsolver_api/x86_64/libaerial_emsolver.so  /usr/local/lib/ ;; \
+      aarch64) cp /tmp/emsolver_api/aarch64/libaerial_emsolver.so /usr/local/lib/ ;; \
+    esac && \
+    rm -rf /tmp/emsolver_api && \
+    ldconfig
+
+# -- Minimal runtime system packages ------------------------------------------
+
+USER root
+
+# Ubuntu 24.04's system pip refuses installs outside a venv (PEP 668) unless
+# told otherwise. This covers every pip invocation below, including ones
+# inside subprocess-spawned build backends that wouldn't inherit an explicit
+# --break-system-packages CLI flag.
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
+# The base image ships a pre-created 'ubuntu' user/group at UID/GID 1000
+# (cloud-init convention); rename it to 'aerial' instead of groupadd/useradd,
+# which would collide on that GID.
+RUN usermod -l aerial ubuntu \
+    && groupmod -n aerial ubuntu \
+    && usermod -d /home/aerial -m aerial
+
+# Patch vulnerable packages inherited from the base image.
+# Only the affected packages are pinned to their fixed versions for
+# reproducibility; everything else remains at the base image's versions.
+# Versions below are noble's (24.04) equivalents — re-verify against the
+# CVEs' actual fixed-version ranges for this base when touching this block.
+#   CVE-2025-68973: gnupg - out-of-bounds write in armor_filter (g10/armor.c)
+RUN apt-get update -y \
+    && apt-get install -y --only-upgrade \
+        gnupg2=2.4.4-2ubuntu17.6 \
+        gpgv=2.4.4-2ubuntu17.6 \
+        gpgsm=2.4.4-2ubuntu17.6 \
+        gpgconf=2.4.4-2ubuntu17.6 \
+        gpg-wks-client=2.4.4-2ubuntu17.6 \
+        gpg-wks-server=2.4.4-2ubuntu17.6 \
+    && rm -rf /var/lib/apt/lists/*
+
+#   CVE-2026-45447: openssl - TLS/SSL vulnerability
+# Hold only after the runtime package install so libssl3t64 can still move
+# with a matching Ubuntu security update pulled in as a dependency.
+RUN apt-get update -y \
+    && apt-get install -y --only-upgrade \
+        openssl \
+        libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Several libs below carry noble's "t64" suffix (64-bit time_t ABI transition)
+# or a bumped SONAME versus their jammy names — not a functional change.
+RUN apt-get update -y \
+    && apt-get install -y \
+    python3-pip \
+    python-is-python3 \
+    libspatialindex6 \
+    libxerces-c3.2t64 \
+    libproj25 \
+    libnuma1 \
+    libprotobuf32t64 \
+    libhdf5-cpp-103-1t64 \
+    libibverbs1 \
+    librdmacm1t64 \
+    libzstd1 \
+    osmium-tool \
+    && apt-mark hold openssl libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Register UCX and OpenUSD shared libraries
+RUN echo "/opt/usd/lib" > /etc/ld.so.conf.d/usd.conf \
+    && ldconfig
+
+ENV PYTHONPATH=/opt/usd/lib/python:/usr/share/sumo/tools
+ENV LD_LIBRARY_PATH=/opt/usd/lib
+
+# -- Runtime Python packages --------------------------------------------------
+# Mirrors the dependencies declared in src_py/aodt/pyproject.toml plus
+# packages needed at runtime by aodt.app.sim.
+
+RUN pip3 install --no-cache-dir --break-system-packages \
+    clickhouse-driver==0.2.9 \
+    orjson==3.11.6 \
+    tzlocal==5.3.1 \
+    cuda-python==12.9.0 \
+    cupy-cuda12x==13.4.1 \
+    numpy==2.2.6 \
+    scipy==1.15.3 \
+    torch-tb-profiler==0.4.3 \
+    torchinfo==1.8.0 \
+    trimesh[easy]==4.7.0 \
+    pyproj==3.7.1 \
+    warp-lang==1.11.0 \
+    tqdm==4.67.1 \
+    omegaconf==2.3.0 \
+    grpcio==1.80.0 \
+    protobuf==6.33.5 \
+    pydantic==2.12.5 \
+    boto3==1.42.49 \
+    pyarrow==23.0.1 \
+    "pyiceberg[s3fs]==0.11.0" \
+    nvidia-ml-py==13.595.45 \
+    gpxpy==1.6.2 \
+    temporalio==1.23
+
+# -- Mobility model (prebuilt wheel, staged into mobility_dist/ by
+#    container/build_runtime.sh / mobility:build-wheel before this build
+#    starts) --------------------------------------------------------------
+# Its dependency ranges are satisfied by the pins above; pip verifies that.
+COPY mobility_dist/*.whl /tmp/mobility_dist/
+RUN wheel_count=$(ls /tmp/mobility_dist/*.whl | wc -l) && \
+    [ "$wheel_count" -eq 1 ] || { echo "ERROR: expected exactly one mobility wheel in mobility_dist/, found $wheel_count"; exit 1; } && \
+    pip3 install --no-cache-dir --break-system-packages /tmp/mobility_dist/*.whl && \
+    rm -rf /tmp/mobility_dist
+
+# On ARM there is no usd-core wheel; the OpenUSD bindings come from the devel
+# image at /opt/usd (copied above). Register them on the default sys.path via a
+# .pth so `import pxr` works regardless of PYTHONPATH, matching usd-core on x86.
+RUN case "$(uname -m)" in \
+      x86_64) pip3 install --no-cache-dir --break-system-packages usd-core==25.8 ;; \
+      aarch64|arm64) echo "/opt/usd/lib/python" > /usr/local/lib/python3.12/dist-packages/aodt-openusd.pth ;; \
+      *) echo "Unsupported architecture for USD Python bindings: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && env -u PYTHONPATH python3 -c "from pxr import Usd"
+
+# -- PyTorch with CUDA 12.9 support (must match base image cuda:12.9.1) -------
+RUN pip3 install --no-cache-dir --break-system-packages \
+    torch==2.8.0 --index-url https://download.pytorch.org/whl/cu129
+
+# -- Install the aodt wheel compiled in the builder stage ---------------------
+
+COPY --from=builder /opt/nvidia/aodt_sim/build/py_install/dist/ /tmp/aodt_dist/
+RUN wheel=$(ls -t /tmp/aodt_dist/aodt-*.whl 2>/dev/null | head -1) && \
+    [ -n "$wheel" ] || { echo "ERROR: no aodt wheel found in build/py_install/dist/"; exit 1; } && \
+    pip3 install --no-cache-dir --break-system-packages "$wheel" && \
+    rm -rf /tmp/aodt_dist
+
+# Register native libraries installed by pip wheels so extension modules can
+# resolve dependencies such as libtorch_python.so and liblogger.so.
+RUN set -eux; \
+    torch_lib="$(python3 -c 'from pathlib import Path; import torch; print(Path(torch.__file__).parent / "lib")')"; \
+    aodt_dir="$(python3 -c 'from pathlib import Path; import importlib.util; spec = importlib.util.find_spec("aodt"); print(Path(next(iter(spec.submodule_search_locations))))')"; \
+    { \
+      echo "${torch_lib}"; \
+      for subdir in logger; do \
+        if [ -d "${aodt_dir}/${subdir}" ]; then \
+          echo "${aodt_dir}/${subdir}"; \
+        fi; \
+      done; \
+    } > /etc/ld.so.conf.d/aodt-python-native.conf; \
+    ldconfig
+
+# -- User and environment -----------------------------------------------------
+
+ENV SUMO_HOME=/usr/share/sumo
+ENV PYTHONPATH=/opt/usd/lib/python:/usr/share/sumo/tools
+ENV AODT_HDF5_OUTPUT_DIR=/data
+
+WORKDIR /opt/nvidia/aodt_sim
+
+# Pre-create the unified cache tree owned by 'aerial' so Docker anonymous
+# volume initialization preserves the correct ownership (server runs as aerial).
+RUN mkdir -p /tmp/aodt_cache/assets /tmp/aodt_cache/maps /tmp/aodt_cache/sims \
+    && chown -R aerial:aerial /tmp/aodt_cache
+
+RUN mkdir -p /data && chown aerial:aerial /data
+
+USER aerial
+
+CMD ["python", "-u", "-m", "aodt.dt_server.server"]

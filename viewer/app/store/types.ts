@@ -17,7 +17,6 @@ export type {
   Position,
   TimeIndexedPosition,
   RadioUnit,
-  DistributedUnit,
   Scatterer,
   UserEquipment,
   Waypoint,

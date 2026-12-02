@@ -21,9 +21,8 @@ describe("baseLayers", () => {
       expect(BASE_LAYERS.length).toBeGreaterThan(0);
     });
 
-    it("should include sentinel2, carto-dark, carto-light, carto-voyager, osm", () => {
+    it("should include carto-dark, carto-light, carto-voyager, osm", () => {
       const ids = BASE_LAYERS.map((l) => l.id);
-      expect(ids).toContain("sentinel2");
       expect(ids).toContain("carto-dark");
       expect(ids).toContain("carto-light");
       expect(ids).toContain("carto-voyager");
@@ -38,7 +37,7 @@ describe("baseLayers", () => {
         expect(layer).toHaveProperty("url");
         expect(layer).toHaveProperty("credit");
         expect(layer).toHaveProperty("maximumLevel");
-        expect(["wmts", "url", "osm"]).toContain(layer.type);
+        expect(["url", "osm"]).toContain(layer.type);
       });
     });
   });
@@ -51,10 +50,10 @@ describe("baseLayers", () => {
 
   describe("getBaseLayerById", () => {
     it("should return config for valid id", () => {
-      const layer = getBaseLayerById("sentinel2");
+      const layer = getBaseLayerById("carto-dark");
       expect(layer).toBeDefined();
-      expect(layer?.id).toBe("sentinel2");
-      expect(layer?.name).toBe("Sentinel-2 Satellite");
+      expect(layer?.id).toBe("carto-dark");
+      expect(layer?.name).toBe("CARTO Dark");
     });
 
     it("should return config for osm", () => {

@@ -1,5 +1,7 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-// All rights reserved. SPDX-License-Identifier: Apache-2.0
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 #include "client.h"
 #include "example_generate_yaml_config.hpp"
@@ -55,8 +57,7 @@ int main(int argc, char **argv) {
   cudaGetDeviceProperties(&prop, 0);
   LOG(INFO) << "CUDA Device: " << prop.name;
 
-  DigitalTwinClient client(
-      grpc::CreateChannel(server_address, grpc::InsecureChannelCredentials()));
+  DigitalTwinClient client(CreateDigitalTwinChannel(server_address));
 
   // Start streaming server logs to a local file (non-blocking)
   client.StartServerLogStreaming("dt_server.log", "INFO");
@@ -237,6 +238,7 @@ int main(int argc, char **argv) {
     std::vector<std::vector<int>>
         ue_indices_per_ru; // UE indices per RU (list of lists)
     bool is_full_antenna_pair;
+    bool write_cir_angles;
     std::string description;
   };
 
@@ -249,7 +251,8 @@ int main(int argc, char **argv) {
                          0,
                          {0, 1},
                          {{0, 1, 2}, {0, 1, 2}},
-                         false,
+                         false, // is_full_antenna_pair
+                         false, // write_cir_angles
                          "2 RUs, 3 UEs each, single antenna"});
   }
 
@@ -261,8 +264,10 @@ int main(int argc, char **argv) {
                          3,
                          {0, 1},
                          {{ue1}, {ue2}},
-                         true,
-                         "2 RUs, different UEs per RU, full antennas"});
+                         true, // is_full_antenna_pair
+                         true, // write_cir_angles
+                         "2 RUs, different UEs per RU, full antennas, "
+                         "with CIR angles"});
   }
 
   // Test 3: Multiple RUs, subset of UEs (all RUs get same UEs)
@@ -273,14 +278,22 @@ int main(int argc, char **argv) {
       all_rus.push_back(i);
       ues_per_ru.push_back({0, 1}); // Each RU gets UE 0 and 1
     }
-    cir_tests.push_back({0, 5, all_rus, ues_per_ru, true,
-                         "Multiple RUs, 2 UEs each, full antennas"});
+    cir_tests.push_back({0, 5, all_rus, ues_per_ru,
+                         true, // is_full_antenna_pair
+                         true, // write_cir_angles
+                         "Multiple RUs, 2 UEs each, full antennas, "
+                         "with CIR angles"});
   }
 
   // Test 4: Single RU/UE
   if (num_rus >= 1 && num_ues >= 1 && num_slots_or_timesteps_per_batch > 9) {
-    cir_tests.push_back(
-        {1, 9, {0}, {{0}}, false, "1 RU, 1 UE, single antenna"});
+    cir_tests.push_back({1,
+                         9,
+                         {0},
+                         {{0}},
+                         false, // is_full_antenna_pair
+                         false, // write_cir_angles
+                         "1 RU, 1 UE, single antenna"});
   }
 
   // Test 5: Edge case - high batch index (should fail)
@@ -289,7 +302,8 @@ int main(int argc, char **argv) {
                          0,
                          {0},
                          {{0}},
-                         false,
+                         false, // is_full_antenna_pair
+                         false, // write_cir_angles
                          "Edge case: high batch index"});
   }
 
@@ -306,10 +320,13 @@ int main(int argc, char **argv) {
     LOG(INFO) << "📊 Test case 3." << i + 1 << ": " << test.description;
 
     // Step 1: Allocate GPU memory for CIR results using batch allocation
+    // A trailing allow_host_resident_results = true would let the server
+    // place these buffers in host-resident memory instead of refusing an
+    // allocation that does not fit the device (slower to read).
     DigitalTwinClient::CIRBatchAllocation allocation;
     if (!client.AllocateCIRResultsMemory(
-            test.ru_indices, test.ue_indices_per_ru, test.is_full_antenna_pair,
-            allocation)) {
+            test.ru_indices, test.ue_indices_per_ru, test.write_cir_angles,
+            test.is_full_antenna_pair, allocation)) {
       LOG(ERROR) << "Failed to allocate CIR batch memory";
       continue;
     }
@@ -318,6 +335,12 @@ int main(int argc, char **argv) {
     LOG(INFO) << "   Allocated values=" << allocation.total_values_bytes
               << " bytes, delays=" << allocation.total_delays_bytes
               << " bytes for " << test.ru_indices.size() << " RUs";
+    if (test.write_cir_angles) {
+      LOG(INFO) << "   Allocated AOD="
+                << allocation.total_angles_of_departure_bytes
+                << " bytes, AOA=" << allocation.total_angles_of_arrival_bytes
+                << " bytes";
+    }
 
     // Print shape information for each allocated RU (coefficients and delays)
     const int time_step_index =
@@ -380,6 +403,17 @@ int main(int argc, char **argv) {
           client.PrintCIRResultsSample(values_buf.ptr, delays_buf.ptr,
                                        values_shape,
                                        test.ru_indices[time_step_index]);
+        }
+
+        if (test.write_cir_angles) {
+          auto aod_buf = client.FetchBuffer(allocation, "angles_of_departure",
+                                            MemoryType::GPU);
+          auto aoa_buf = client.FetchBuffer(allocation, "angles_of_arrival",
+                                            MemoryType::GPU);
+          if (aod_buf.ptr && aoa_buf.ptr) {
+            LOG(INFO) << "CIR angle buffers accessible (tested RU "
+                      << test.ru_indices[time_step_index] << ")";
+          }
         }
       }
     } else {

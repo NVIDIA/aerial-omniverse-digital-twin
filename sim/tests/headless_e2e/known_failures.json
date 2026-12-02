@@ -1,0 +1,49 @@
+{
+  "_doc": "Registry of the table-law classes known to fail, read by check_tables.py. An entry names the law, the path classes it covers and the two-sided bounds its worst value has to stay inside; the class is still printed as a failure, named with its id, and leaves the exit code alone while the bounds hold. A class outside its bounds, or a failing class no entry names, is a plain failure. Ruling requested for every entry: an entry is a measured, visible defect, not an accepted one.",
+  "findings": {
+    "KF-TAB-2026-001": {
+      "title": "Scatter paths: the tap delay is priced from the phase-lattice cell centre, up to sqrt(3) sqrt(dS) from the exported polyline (1.55 m measured)",
+      "law": "DELAY",
+      "classes": [
+        "diffuse",
+        "diffuse+reflection"
+      ],
+      "since": "2026-09-22",
+      "text": "Every specular class (line of sight, reflection, diffraction and their chains) has a tap within 2 ps of its exported polyline over c in slow mode (50 million paths of a 1 x 1110 run, 16 million of a 64T64R run) and within the panel apertures in fast mode (2 x 4, shipped configuration: worst 1.31e-10 s against a bound of 1.49e-10 s). The classes with a scatter interaction do not, and the solver documents why: the delay and carrier phase of a record with a diffuse waypoint price the two legs adjacent to that waypoint from the centre of the waypoint's phase-lattice cell, not from the exported point, so that every record of one cell carries the same delay and phase (aerial_em_kernels.cu, 'Cell-center propagation reference'; diffuse_patch_lattice.h). The cell is a cube of side sqrt(dS) around the exported point, so the two legs together move by at most sqrt(3) sqrt(dS): 1.73 m = 5.77e-9 s at the 1 m^2 the building meshes carry when the asset sets no patch area (the vehicle meshes carry 0.4 m^2, the vegetation ones 4 m^2; the class does not separate faces, so the bound is the largest patch area of the run's scattering meshes). Measured: shipped configuration, 2 x 4 4T4R, fast, cap 1000: scatter 9200 of 111152 paths beyond the aperture bound, worst 1.84e-9 s (55 cm); scatter+reflection 6720 of 13680, worst 4.20e-9 s (1.26 m). Slow mode: 1 x 1110, cap 500: 29385852 of 30523136 scatter paths beyond 10 ps, worst 5.18e-9 s (1.55 m); 2 x 4 with a vehicle, cap 500: 619160 of 645120, worst 4.41e-9 s; 2 x 4, 14 symbols, cap 1000: 138992 of 153664, worst 3.27e-9 s. Every measured value is inside the cell-centre bound, so this is the solver's own delay quantum for the diffuse class and not a mismatch between the tap and its path; the bounds below are that quantum. The question left is a client one: whether the raypaths table should export the priced point beside the elected one. The amplitude is not read here.",
+      "bounds": {
+        "worst_s": [
+          1e-11,
+          5.77e-09
+        ]
+      },
+      "measured": {
+        "worst_s": 5.18e-09,
+        "shipped_configuration": {
+          "worst_s": 4.2e-09,
+          "beyond_bound": "9200 of 111152 scatter, 6720 of 13680 scatter+reflection"
+        },
+        "runs": "2 x 4 fast cap 1000 (shipped); 1 x 1110 slow cap 500; 2 x 4 vehicle slow cap 500; 2 x 4 14 symbols slow cap 1000",
+        "bound_derivation": "sqrt(3) * sqrt(dS) / c with dS = 1 m^2, the building meshes of these runs"
+      },
+      "ruling": "question 2026-09-22: export the priced point in the raypaths table, or leave the exported point as the elected one",
+      "entries": [
+        "check_tables.py DELAY"
+      ]
+    },
+    "KF-RCPT-2026-001": {
+      "title": "Fast-mode truncation receipts name the pooled unit '(rx, antenna-pair)s' for a cut that is per receiver",
+      "law": "RECEIPT_TEXT",
+      "classes": [],
+      "since": "2026-09-22",
+      "text": "Fast mode caps the centre paths every antenna pair shares, so the unit it cuts per is the receiver; its receipts read 'per-pass truncation: N (rx, antenna-pair)s exceed max_num_paths_per_ant_pair=...', word for word what a pooled cut over N pairs writes. Measured on the small scene of the receipt tests (cap 2, fast mode): '1 (rx, antenna-pair)s exceed'; on a shipped-configuration run (fast, cap 1000): '4 (rx, antenna-pair)s exceed' beside a truncation summary that says 'bound at 4 receiver(s)'. A reader of the log cannot tell the two units apart. The text is the library's; changing it is a solver change and was not made here. Registered as a strict expected failure in the receipt tests so that it turns green by itself when the text names the unit.",
+      "bounds": {},
+      "measured": {
+        "text": "per-pass truncation: 1 (rx, antenna-pair)s exceed max_num_paths_per_ant_pair=2"
+      },
+      "ruling": "requested 2026-09-22",
+      "entries": [
+        "aodt/emsolver/test_emsolver_truncation.py::test_the_fast_mode_receipt_names_the_unit_it_counts_in (xfail, strict)"
+      ]
+    }
+  }
+}

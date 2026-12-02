@@ -53,7 +53,7 @@ describe("scenarioSlice", () => {
       expect(slice.scenarioParams.emDiffuseType).toBe("Lambertian");
       expect(slice.scenarioParams.enableWidebandCFRs).toBe(true);
       expect(slice.scenarioParams.emittedRays).toBe(1);
-      expect(slice.scenarioParams.maxPathsPerAntPair).toBe(500);
+      expect(slice.scenarioParams.maxPathsPerAntPair).toBe(1000);
     });
 
     it("should have correct UE defaults", () => {

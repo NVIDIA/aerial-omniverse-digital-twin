@@ -6,6 +6,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { Raypath } from "@/types";
 import type { RaypathFilterState } from "@/store/utils/localStorage";
+import { MAX_ROWS_PER_RAY_QUERY } from "@/utils/rayBudget";
 
 vi.mock("@/store/utils/localStorage", () => ({
   loadRaypathFilters: vi.fn(() => null),
@@ -17,7 +18,7 @@ vi.mock("./dataLoader", () => ({
 }));
 
 vi.mock("@/services/database", () => ({
-  minioClient: {
+  s3Client: {
     hasCatalog: vi.fn(() => false),
   },
 }));
@@ -354,7 +355,7 @@ describe("RaypathManager", () => {
   });
 
   describe("load", () => {
-    it("should handle MinIO load errors", async () => {
+    it("should handle S3 load errors", async () => {
       const { fetchFromDataSource } = await import("./dataLoader");
       vi.mocked(fetchFromDataSource).mockResolvedValue({
         error: "Not connected",
@@ -371,7 +372,7 @@ describe("RaypathManager", () => {
       consoleSpy.mockRestore();
     });
 
-    it("should handle empty MinIO data", async () => {
+    it("should handle empty S3 data", async () => {
       const { fetchFromDataSource } = await import("./dataLoader");
       vi.mocked(fetchFromDataSource).mockResolvedValue({
         data: [],
@@ -381,7 +382,7 @@ describe("RaypathManager", () => {
       expect(manager.getAll()).toHaveLength(0);
     });
 
-    it("should process Iceberg format raypaths from MinIO", async () => {
+    it("should process Iceberg format raypaths from S3", async () => {
       const { fetchFromDataSource } = await import("./dataLoader");
       vi.mocked(fetchFromDataSource).mockResolvedValue({
         data: [
@@ -495,7 +496,7 @@ describe("RaypathManager", () => {
 
       const firstLoad = manager.load("db_old");
       const secondGen = await manager.load("db_new");
-      expect(manager.isBaselineLoadCurrent(secondGen)).toBe(true);
+      expect(manager.isLoadCurrent(secondGen)).toBe(true);
       expect(manager.getAll()[0].ru_id).toBe(2);
 
       resolveFirst({
@@ -514,60 +515,382 @@ describe("RaypathManager", () => {
         rows: 1,
       });
       const firstGen = await firstLoad;
-      expect(manager.isBaselineLoadCurrent(firstGen)).toBe(false);
+      expect(manager.isLoadCurrent(firstGen)).toBe(false);
       expect(manager.getAll()[0].ru_id).toBe(2);
     });
   });
 
-  describe("detail window", () => {
-    it("merges detail rays onto the baseline and clears them", async () => {
+  describe("ray share", () => {
+    const row = (t: number, power = -10) => ({
+      time_idx: t,
+      ru_id: 1,
+      ue_id: 1,
+      points: [
+        { "1": 0, "2": 0, "3": 0 },
+        { "1": 1, "2": 1, "3": 1 },
+      ],
+      power_dB: power,
+    });
+
+    it("loads a catalog run in chunks of time steps, asking for the share", async () => {
       const { fetchFromDataSource } = await import("./dataLoader");
-      const { minioClient } = await import("@/services/database");
-      vi.mocked(minioClient.hasCatalog).mockReturnValue(true);
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(true);
+      vi.mocked(fetchFromDataSource).mockImplementation(async (table) =>
+        table === "time_info"
+          ? {
+              data: Array.from({ length: 40 }, (_, t) => ({ time_idx: t })),
+              rows: 40,
+            }
+          : { data: [row(0)], rows: 1 },
+      );
 
+      await manager.load("db", 25);
+
+      const rayCalls = vi
+        .mocked(fetchFromDataSource)
+        .mock.calls.filter(([table]) => table === "raypaths");
+      expect(rayCalls.map(([, , opts]) => opts)).toEqual([
+        {
+          where: "time_idx BETWEEN 0 AND 15",
+          rayBudget: MAX_ROWS_PER_RAY_QUERY,
+          rayFraction: 0.25,
+        },
+        {
+          where: "time_idx BETWEEN 16 AND 31",
+          rayBudget: MAX_ROWS_PER_RAY_QUERY,
+          rayFraction: 0.25,
+        },
+        {
+          where: "time_idx BETWEEN 32 AND 39",
+          rayBudget: MAX_ROWS_PER_RAY_QUERY,
+          rayFraction: 0.25,
+        },
+      ]);
+      expect(manager.getCached()).toHaveLength(3);
+      expect(manager.getLoadedPercent()).toBe(25);
+    });
+
+    it("splits a chunk that hits the per-query row cap", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(true);
+      vi.mocked(fetchFromDataSource).mockImplementation(
+        async (table, _db, opts) => {
+          if (table === "time_info") {
+            return {
+              data: Array.from({ length: 16 }, (_, t) => ({ time_idx: t })),
+              rows: 16,
+            };
+          }
+          if (opts?.where === "time_idx BETWEEN 0 AND 15") {
+            return {
+              data: new Array(MAX_ROWS_PER_RAY_QUERY).fill(row(0)),
+              rows: MAX_ROWS_PER_RAY_QUERY,
+            };
+          }
+          return { data: [row(1)], rows: 1 };
+        },
+      );
+
+      await manager.load("db", 100);
+
+      const wheres = vi
+        .mocked(fetchFromDataSource)
+        .mock.calls.filter(([table]) => table === "raypaths")
+        .map(([, , opts]) => opts?.where);
+      expect(wheres).toEqual([
+        "time_idx BETWEEN 0 AND 15",
+        "time_idx BETWEEN 0 AND 7",
+        "time_idx BETWEEN 8 AND 15",
+      ]);
+      expect(manager.getCached()).toHaveLength(2);
+    });
+
+    it("draws a lower share from memory and never more than is loaded", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(false);
       vi.mocked(fetchFromDataSource).mockResolvedValue({
-        data: [
-          {
-            time_idx: 5,
-            ru_id: 1,
-            ue_id: 1,
-            points: [
-              { "1": 0, "2": 0, "3": 0 },
-              { "1": 1, "2": 1, "3": 1 },
-            ],
-            power_dB: -10,
-          },
-        ],
-        rows: 1,
-      });
-      await manager.load("db");
-      expect(manager.getAll()).toHaveLength(1);
-
-      vi.mocked(fetchFromDataSource).mockResolvedValue({
-        data: [
-          {
-            time_idx: 5,
-            ru_id: 1,
-            ue_id: 2,
-            points: [
-              { "1": 0, "2": 0, "3": 0 },
-              { "1": 2, "2": 2, "3": 2 },
-            ],
-            power_dB: -40,
-          },
-        ],
-        rows: 1,
+        data: Array.from({ length: 10 }, (_, t) => row(t, -t)),
+        rows: 10,
       });
 
-      await manager.loadDetailWindow(5);
+      await manager.load("db", 50);
+      expect(manager.getCached()).toHaveLength(5);
+      expect(manager.getAll()).toHaveLength(5);
+
+      manager.setDisplayPercent(20);
       expect(manager.getAll()).toHaveLength(2);
-      expect(fetchFromDataSource).toHaveBeenLastCalledWith("raypaths", "db", {
-        where: "time_idx BETWEEN 2 AND 8",
-        rayBudget: 500 + 800,
+      expect(fetchFromDataSource).toHaveBeenCalledTimes(1);
+
+      manager.setDisplayPercent(80);
+      expect(manager.getAll()).toHaveLength(5);
+      expect(manager.getLoadedPercent()).toBe(50);
+    });
+
+    it("stops at the first missing raypaths table and says so", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(true);
+      vi.mocked(fetchFromDataSource).mockImplementation(async (table) =>
+        table === "time_info"
+          ? {
+              data: Array.from({ length: 40 }, (_, t) => ({ time_idx: t })),
+              rows: 40,
+            }
+          : { data: [], rows: 0, error: "Table not found: db.raypaths" },
+      );
+
+      await manager.load("db", 10);
+
+      const rayCalls = vi
+        .mocked(fetchFromDataSource)
+        .mock.calls.filter(([table]) => table === "raypaths");
+      expect(rayCalls).toHaveLength(1);
+      expect(manager.getLoadState()).toMatchObject({
+        loading: false,
+        noRayPaths: true,
+      });
+      expect(manager.getAll()).toEqual([]);
+    });
+
+    it("draws each chunk as it arrives and reports progress", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(true);
+      vi.mocked(fetchFromDataSource).mockImplementation(
+        async (table, _db, opts) => {
+          if (table === "time_info") {
+            return {
+              data: Array.from({ length: 40 }, (_, t) => ({ time_idx: t })),
+              rows: 40,
+            };
+          }
+          const first = Number(/BETWEEN (\d+)/.exec(opts!.where!)![1]);
+          return { data: [row(first)], rows: 1 };
+        },
+      );
+      const seen: Array<{ drawn: number; done: number; total: number }> = [];
+      manager.subscribe((rays) =>
+        seen.push({
+          drawn: rays.length,
+          done: manager.getLoadState().chunksDone,
+          total: manager.getLoadState().chunksTotal,
+        }),
+      );
+
+      await manager.load("db", 100);
+
+      expect(seen).toContainEqual({ drawn: 1, done: 1, total: 3 });
+      expect(seen).toContainEqual({ drawn: 2, done: 2, total: 3 });
+      expect(manager.getAll()).toHaveLength(3);
+      expect(manager.getLoadState()).toMatchObject({
+        loading: false,
+        chunksDone: 3,
+        chunksTotal: 3,
+        noRayPaths: false,
+      });
+    });
+
+    const catalogRun = async (
+      timeSteps: number,
+      rays: (opts: { where?: string }) => {
+        data: any[];
+        rows: number;
+        error?: string;
+      },
+    ) => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(true);
+      vi.mocked(fetchFromDataSource).mockImplementation(
+        async (table, _db, opts) =>
+          table === "time_info"
+            ? {
+                data: Array.from({ length: timeSteps }, (_, t) => ({
+                  time_idx: t,
+                })),
+                rows: timeSteps,
+              }
+            : rays(opts ?? {}),
+      );
+    };
+
+    it("reports a failed chunk instead of a complete load", async () => {
+      await catalogRun(40, ({ where }) =>
+        where === "time_idx BETWEEN 16 AND 31"
+          ? { data: [], rows: 0, error: "HTTP 502" }
+          : { data: [row(Number(/BETWEEN (\d+)/.exec(where!)![1]))], rows: 1 },
+      );
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      await manager.load("db", 100);
+
+      expect(manager.getCached()).toHaveLength(2);
+      expect(manager.getLoadState()).toMatchObject({
+        loading: false,
+        chunksDone: 3,
+        failed: true,
+      });
+    });
+
+    it("reports a load that throws as failed", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(false);
+      vi.mocked(fetchFromDataSource).mockResolvedValue({
+        data: [],
+        rows: 0,
+        error: "Not connected",
+      });
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      await manager.load("db", 10);
+
+      expect(manager.getLoadState()).toMatchObject({
+        loading: false,
+        failed: true,
+      });
+    });
+
+    it("keeps a stale missing-table answer off a newer load", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(true);
+      let answerStale!: () => void;
+      vi.mocked(fetchFromDataSource)
+        .mockResolvedValueOnce({ data: [], rows: 0 }) // time_info, stale load
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answerStale = () =>
+                resolve({
+                  data: [],
+                  rows: 0,
+                  error: "Table not found: old.raypaths",
+                });
+            }),
+        )
+        .mockResolvedValueOnce({ data: [], rows: 0 }) // time_info, new load
+        .mockImplementationOnce(() => new Promise(() => {})); // still loading
+
+      const stale = manager.load("old", 10);
+      await vi.waitFor(() => expect(answerStale).toBeDefined());
+      void manager.load("new", 10);
+      await vi.waitFor(() =>
+        expect(fetchFromDataSource).toHaveBeenCalledTimes(4),
+      );
+      answerStale();
+      await stale;
+
+      expect(manager.getLoadState()).toMatchObject({
+        loading: true,
+        noRayPaths: false,
+      });
+    });
+
+    it("applies sparsity and the per-link cap to each chunk before drawing it", async () => {
+      await catalogRun(40, ({ where }) => {
+        const [first, last] = /BETWEEN (\d+) AND (\d+)/
+          .exec(where!)!
+          .slice(1)
+          .map(Number);
+        const data = [];
+        for (let t = first; t <= last; t++) {
+          data.push(row(t, -10), row(t, -20));
+        }
+        return { data, rows: data.length };
+      });
+      const drawn: Raypath[][] = [];
+      manager.subscribe((rays: Raypath[]) => drawn.push(rays));
+
+      await manager.load("db", 100, { raysSparsity: 4, maxVisibleRayPaths: 1 });
+
+      for (const rays of drawn) {
+        expect(rays.every((r) => r.time_idx % 4 === 0)).toBe(true);
+        expect(rays.every((r) => r.power_dB === -10)).toBe(true);
+      }
+      expect(
+        manager
+          .getAll()
+          .map((r: Raypath) => r.time_idx)
+          .sort((a: number, b: number) => a - b),
+      ).toEqual([0, 4, 8, 12, 16, 20, 24, 28, 32, 36]);
+    });
+
+    it("says when a source cap cut the share short", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(false);
+      vi.mocked(fetchFromDataSource).mockResolvedValue({
+        data: [row(0), row(1)],
+        rows: 2,
+        truncated: true,
       });
 
-      manager.clearDetail();
-      expect(manager.getAll()).toHaveLength(1);
+      await manager.load("db", 50);
+
+      expect(manager.getLoadState()).toMatchObject({
+        failed: false,
+        truncated: true,
+      });
+    });
+
+    it("ignores a source cap reported to a stale Parquet load", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(false);
+      let answerStale!: () => void;
+      vi.mocked(fetchFromDataSource)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              answerStale = () =>
+                resolve({ data: [row(0)], rows: 1, truncated: true });
+            }),
+        )
+        .mockResolvedValueOnce({ data: [row(0), row(1)], rows: 2 });
+
+      const stale = manager.load("old", 100);
+      await manager.load("new", 100);
+      answerStale();
+      await stale;
+
+      expect(manager.getLoadState().truncated).toBe(false);
+      expect(manager.getCached()).toHaveLength(2);
+    });
+
+    it("picks sparse Parquet time steps from every ray read, not the share", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(false);
+      // Priority order puts UE 1 first, so a 50% share keeps only time
+      // step 1 (UE 1) and drops time step 0 (UE 2).
+      vi.mocked(fetchFromDataSource).mockResolvedValue({
+        data: [{ ...row(0), ue_id: 2 }, row(1)],
+        rows: 2,
+      });
+
+      await manager.load("db", 50, { raysSparsity: 2, maxVisibleRayPaths: 0 });
+
+      // Sparsity keeps time step 0 of the run, which the share dropped.
+      expect(manager.getCached()).toEqual([]);
+    });
+
+    it("falls back to the default share for a non-numeric percent", async () => {
+      const { fetchFromDataSource } = await import("./dataLoader");
+      const { s3Client } = await import("@/services/database");
+      vi.mocked(s3Client.hasCatalog).mockReturnValue(false);
+      vi.mocked(fetchFromDataSource).mockResolvedValue({
+        data: Array.from({ length: 20 }, (_, t) => row(t)),
+        rows: 20,
+      });
+
+      await manager.load("db", NaN);
+
+      expect(manager.getLoadedPercent()).toBe(10);
+      expect(manager.getCached()).toHaveLength(2);
     });
   });
 });

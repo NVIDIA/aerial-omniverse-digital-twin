@@ -13,7 +13,6 @@ import {
 } from "@/services/cesium";
 import {
   useRadioUnits,
-  useDistributedUnits,
   useScatterers,
   useUserEquipments,
   usePanels,
@@ -22,7 +21,6 @@ import {
 import { spawnZoneManager } from "~/managers/spawnZoneManager";
 import {
   RadioUnitIcon,
-  DistributedUnitIcon,
   UserEquipmentIcon,
   ScattererIcon,
   PanelIcon,
@@ -42,7 +40,6 @@ export const EntitiesPanel: React.FC = () => {
 
   // Use manager hooks for entity data
   const radioUnits = useRadioUnits();
-  const distributedUnits = useDistributedUnits();
   const scatterers = useScatterers();
   const userEquipments = useUserEquipments();
   const panels = usePanels();
@@ -50,7 +47,6 @@ export const EntitiesPanel: React.FC = () => {
   const [expandedSections, setExpandedSections] = useState({
     buildings: true,
     radioUnits: true,
-    distributedUnits: true,
     scatterers: true,
     userEquipments: true,
     panels: true,
@@ -202,74 +198,6 @@ export const EntitiesPanel: React.FC = () => {
                             zoomTo(`ru-${ruId}`);
                           }}
                           title="Zoom to radio unit"
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Distributed Units Section */}
-        <div className="border-b border-gray-800">
-          <button
-            onClick={() => toggleSection("distributedUnits")}
-            className="w-full flex items-center justify-between px-4 py-3 bg-gray-800/50 hover:bg-gray-800/70 transition-colors"
-          >
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold text-[#76B900]">
-                Distributed Units
-              </span>
-              <span className="text-xs text-gray-400 bg-gray-700 px-2 py-0.5 rounded">
-                {distributedUnits.size}
-              </span>
-            </div>
-            <svg
-              className={`w-4 h-4 text-gray-400 transition-transform ${expandedSections.distributedUnits ? "rotate-180" : ""}`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </button>
-          {expandedSections.distributedUnits && (
-            <div className="p-4 bg-gray-850/30">
-              {distributedUnits.size === 0 ? (
-                <div className="text-center py-6 text-gray-400 text-xs">
-                  <DistributedUnitIcon className="w-10 h-auto mx-auto mb-2 opacity-50" />
-                  <p>No distributed units added yet</p>
-                </div>
-              ) : (
-                <div className="max-h-60 overflow-y-auto pr-1">
-                  {Array.from(distributedUnits.keys()).map((duId) => (
-                    <div
-                      key={duId}
-                      className={`px-2 py-1.5 rounded border cursor-pointer transition-all ${
-                        isCesiumEntity(selectedObject) &&
-                        selectedObject.id === `du-${duId}`
-                          ? "border-[#76B900] bg-gray-800/60"
-                          : "border-gray-700 bg-gray-800/40 hover:border-gray-600"
-                      }`}
-                      onClick={() => setSelectedObject(`du-${duId}`)}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs font-medium text-white truncate">{`DU ${duId}`}</p>
-                        </div>
-                        <ZoomButton
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            zoomTo(`du-${duId}`);
-                          }}
-                          title="Zoom to distributed unit"
                         />
                       </div>
                     </div>

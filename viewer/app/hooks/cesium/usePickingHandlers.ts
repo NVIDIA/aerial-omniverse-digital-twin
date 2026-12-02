@@ -27,12 +27,67 @@ import {
   getAzimuthAngleFromScreen,
   getTiltAngleFromScreen,
 } from "@/utils/rotateGizmo";
+import {
+  cartographicDelta,
+  storedBaseHeight,
+  translateRadioUnit,
+  translateUserEquipment,
+  userEquipmentAnchor,
+} from "@/utils/entityDrag";
 import * as Cesium from "cesium";
 import { radioUnitManager } from "~/managers/radioUnitManager";
-import { distributedUnitManager } from "~/managers/distributedUnitManager";
 import { userEquipmentManager } from "~/managers/userEquipmentManager";
 import { scattererManager } from "~/managers/scattererManager";
+import { getLoadedTilesets } from "~/components/layers/TileManager";
 import { TIMELINE_CONFIG } from "@/constants/timeline";
+import type { Position, RadioUnit, UserEquipment } from "@/types";
+
+/** Buildings tileset that a free-dragged RU may land on. */
+const BUILDINGS_TILESET_ID = "gis_exterior";
+
+/**
+ * Minimum interval (ms) between manager notifications while an entity is
+ * dragged. Each notification re-renders the properties panel and rebuilds
+ * the layer, so the viewport follows the cursor every frame while the panel
+ * and the layer catch up at this rate; the final state is always published
+ * when the drag ends.
+ */
+const DRAG_NOTIFY_INTERVAL_MS = 100;
+/** How far above an RU the ray that re-mounts it on the surface starts. */
+const REMOUNT_RAY_START_ABOVE_M = 1000;
+
+/**
+ * State captured when a drag starts moving an RU or UE. Every move is
+ * computed from this snapshot plus the cursor's total displacement, so a
+ * drag never accumulates rounding and the stored position of the entity
+ * (mount point / ground position) is kept apart from where it is rendered.
+ */
+type DragSnapshot =
+  | {
+      kind: "radioUnit";
+      id: number;
+      position: Position;
+      /** RU height (mount point to antenna) when the drag began. */
+      height: number;
+      /** Rendered (antenna) position when the drag began. */
+      rendered: Cesium.Cartographic;
+    }
+  | {
+      kind: "userEquipment";
+      id: number;
+      ue: UserEquipment;
+      /** Stored position the drag is anchored to (route sample or waypoint). */
+      anchor: Position;
+      /**
+       * Ground height under the anchor. A free drag shifts the UE by the
+       * change in ground, so its height above the ground (e.g. an aerial
+       * UE's altitude) is kept. Null until it is known: see
+       * `userEquipmentAnchorGround`.
+       */
+      anchorGround: number | null;
+      /** Rendered (reception point) position when the drag began. */
+      rendered: Cesium.Cartographic;
+    };
 
 // Helper to check if object is a Cesium Entity (not null and not 3D tile feature)
 const isCesiumEntity = (obj: any): obj is Cesium.Entity => isEntity(obj);
@@ -41,17 +96,17 @@ const isCesiumEntity = (obj: any): obj is Cesium.Entity => isEntity(obj);
 const isCesium3DTileFeature = (obj: any): obj is Cesium.Cesium3DTileFeature =>
   is3DTileFeature(obj);
 
-// Helper to check if object is draggable (radio units, distributed units, user equipment, and scatterers)
+// Helper to check if object is draggable (radio units, outdoor manual user
+// equipment, and scatterers)
 const isObjectDraggable = (obj: any): boolean => {
   if (!obj || !(obj instanceof window.Cesium.Entity)) {
     return false;
   }
-  return (
-    isRadioUnit(obj) ||
-    isUserEquipment(obj) ||
-    isScatterer(obj) ||
-    obj.id.startsWith("du-")
-  );
+  if (isUserEquipment(obj)) {
+    const ueId = extractUserEquipmentId(obj.id);
+    return ueId != null && userEquipmentManager.canDrag(ueId);
+  }
+  return isRadioUnit(obj) || isScatterer(obj);
 };
 
 // Helper to check if object is rotatable (RU only – orientation / mech_azimuth / mech_tilt)
@@ -63,10 +118,6 @@ const isObjectRotatable = (obj: any): boolean => {
 // Helper to extract radio unit ID from entity ID
 const extractRadioUnitId = (entityId: string): number | null =>
   extractEntityId(entityId, "ru");
-
-// Helper to extract distributed unit ID from entity ID
-const extractDistributedUnitId = (entityId: string): number | null =>
-  extractEntityId(entityId, "du");
 
 // Helper to extract user equipment ID from entity ID
 const extractUserEquipmentId = (entityId: string): number | null =>
@@ -147,6 +198,14 @@ export const usePickingHandlers = ({
   const axisScreenDirRef = useRef<Cesium.Cartesian2 | null>(null);
   /** Saved SampledPositionProperty during UE/Scatterer drag so we can set position directly for 1:1 cursor tracking. */
   const savedPositionPropertyRef = useRef<any>(null);
+  /** Entity state at the start of the current RU/UE drag; null when no drag has moved anything yet. */
+  const dragSnapshotRef = useRef<DragSnapshot | null>(null);
+  /** Time of the last manager notification during the current drag. */
+  const lastDragNotifyRef = useRef(0);
+  /** Translated UE state not yet published to the manager (throttled). */
+  const pendingUeDragRef = useRef<
+    ({ id: number } & Pick<UserEquipment, "positions" | "waypoints">) | null
+  >(null);
   /** Rotate drag: ring being dragged (azimuth | tilt). */
   const rotateDragRingRef = useRef<"azimuth" | "tilt" | null>(null);
   /** Rotate drag: screen angle at mouse down (for delta). */
@@ -177,7 +236,7 @@ export const usePickingHandlers = ({
     // Helper function to parse entity ID and extract type and unique ID
     function parseEntityType(
       entityIdString: string,
-    ): "radioUnit" | "distributedUnit" | "userEquipment" | "scatterer" | null {
+    ): "radioUnit" | "userEquipment" | "scatterer" | null {
       if (!entityIdString) return null;
 
       // Pattern: {type}-{id} or {type}-{subtype}-{id}
@@ -187,14 +246,9 @@ export const usePickingHandlers = ({
 
       // Map entity prefixes to their types
       const typeMap: {
-        [key: string]:
-          | "radioUnit"
-          | "distributedUnit"
-          | "userEquipment"
-          | "scatterer";
+        [key: string]: "radioUnit" | "userEquipment" | "scatterer";
       } = {
         ru: "radioUnit",
-        du: "distributedUnit",
         ue: "userEquipment",
         scatterer: "scatterer",
       };
@@ -593,7 +647,11 @@ export const usePickingHandlers = ({
         if (objectToSelect == null) return;
       } else if (
         isCesium3DTileFeature(object) &&
-        object.tileset?._selectable === false
+        (
+          object.tileset as Cesium.Cesium3DTileset & {
+            _selectable?: boolean;
+          }
+        )?._selectable === false
       ) {
         return;
       } else {
@@ -626,83 +684,47 @@ export const usePickingHandlers = ({
       if (currentState.draggingObject) {
         const draggingObject = currentState.draggingObject;
 
-        // Restore SampledPositionProperty for UE/Scatterer and commit the final sample
-        let finalPos: Cesium.Cartesian3 | undefined;
-        if (
-          savedPositionPropertyRef.current &&
-          isCesiumEntity(draggingObject)
-        ) {
-          finalPos = draggingObject.position?.getValue(Cesium.JulianDate.now());
-          draggingObject.position = savedPositionPropertyRef.current;
-          if (finalPos) {
-            const carto = Cesium.Cartographic.fromCartesian(finalPos);
-            updateSampledPositionAtTime(draggingObject, viewer, carto);
+        if (isCesiumEntity(draggingObject)) {
+          const entityType = parseEntityType(draggingObject.id);
+
+          if (entityType === "scatterer") {
+            // Restore the SampledPositionProperty and commit the final sample
+            if (savedPositionPropertyRef.current) {
+              const finalPos = draggingObject.position?.getValue(
+                Cesium.JulianDate.now(),
+              );
+              draggingObject.position = savedPositionPropertyRef.current;
+              if (finalPos) {
+                updateSampledPositionAtTime(
+                  draggingObject,
+                  viewer,
+                  Cesium.Cartographic.fromCartesian(finalPos),
+                );
+              }
+            }
+            scattererManager.setAll(scattererManager.getAll());
+          } else {
+            // RU / UE: the manager already holds the dragged state (the
+            // last move may have been skipped by the notification throttle,
+            // so publish it once more). The layers rebuild the entity from
+            // the manager, which also replaces the temporary constant
+            // position used while dragging.
+            publishDragState(true);
+            const snapshot = dragSnapshotRef.current;
+            const axis =
+              currentState.draggingGizmoAxis ?? axisDragAxisRef.current;
+            if (
+              snapshot?.kind === "radioUnit" &&
+              (axis === "x" || axis === "y")
+            ) {
+              remountRadioUnitOnSurface(snapshot.id);
+            }
           }
           savedPositionPropertyRef.current = null;
-        }
-
-        if (isCesiumEntity(draggingObject)) {
           viewer.scene.requestRender();
-
-          const entityType = parseEntityType(draggingObject.id);
-          if (entityType === "radioUnit") {
-            const ruId = extractRadioUnitId(draggingObject.id);
-            if (ruId != null) {
-              const ru = radioUnitManager.get(ruId);
-              if (ru != null) {
-                radioUnitManager.update(ruId, {
-                  position: {
-                    cartographic: ru.position.cartographic,
-                    terrainHeight: ru.position.terrainHeight,
-                  },
-                });
-              }
-            }
-          } else if (entityType === "distributedUnit") {
-            const duId = extractDistributedUnitId(draggingObject.id);
-            if (duId != null) distributedUnitManager.update(duId, {});
-          } else if (entityType === "userEquipment") {
-            const ueId = extractUserEquipmentId(draggingObject.id);
-            if (ueId != null) {
-              if (finalPos) {
-                const carto = Cesium.Cartographic.fromCartesian(finalPos);
-                const ue = userEquipmentManager.get(ueId);
-                if (ue && ue.positions.length > 0) {
-                  const timeIdx = getCurrentTimeIndex(viewer);
-                  let posEntry = ue.positions.find(
-                    (p) => p.timeIdx === timeIdx,
-                  );
-                  if (!posEntry) {
-                    posEntry = {
-                      timeIdx,
-                      position: {
-                        cartographic: new Cesium.Cartographic(
-                          carto.longitude,
-                          carto.latitude,
-                          carto.height,
-                        ),
-                        terrainHeight: 0,
-                      },
-                    };
-                    ue.positions.push(posEntry);
-                    ue.positions.sort((a, b) => a.timeIdx - b.timeIdx);
-                  } else {
-                    posEntry.position.cartographic = new Cesium.Cartographic(
-                      carto.longitude,
-                      carto.latitude,
-                      carto.height,
-                    );
-                    posEntry.position.terrainHeight = 0;
-                  }
-                }
-              }
-              userEquipmentManager.update(ueId, {});
-            }
-          } else if (entityType === "scatterer") {
-            scattererManager.setAll(scattererManager.getAll());
-          }
         }
 
+        dragSnapshotRef.current = null;
         axisDragAxisRef.current = null;
         axisDragStartScreenRef.current = null;
         axisScreenDirRef.current = null;
@@ -1035,6 +1057,203 @@ export const usePickingHandlers = ({
       );
     }
 
+    /**
+     * Push the dragged UE state to its manager. Throttled unless `force`, so
+     * the panel and the layer follow the drag without rebuilding on every
+     * mouse move; the final move is always published on LEFT_UP.
+     */
+    function publishDragState(force: boolean) {
+      const pending = pendingUeDragRef.current;
+      if (!pending) return;
+      const now = Date.now();
+      if (!force && now - lastDragNotifyRef.current < DRAG_NOTIFY_INTERVAL_MS) {
+        return;
+      }
+      lastDragNotifyRef.current = now;
+      userEquipmentManager.update(pending.id, {
+        positions: pending.positions,
+        waypoints: pending.waypoints,
+      });
+      if (force) pendingUeDragRef.current = null;
+    }
+
+    function clonePosition(position: Position): Position {
+      return {
+        cartographic: Cesium.Cartographic.clone(position.cartographic),
+        terrainHeight: position.terrainHeight ?? 0,
+      };
+    }
+
+    /** Rendered position of a stored position raised by the entity height. */
+    function renderedCartographic(
+      position: Position,
+      entityHeight: number,
+    ): Cesium.Cartographic {
+      return new Cesium.Cartographic(
+        position.cartographic.longitude,
+        position.cartographic.latitude,
+        storedBaseHeight(position) + entityHeight,
+      );
+    }
+
+    /**
+     * Snapshot of the RU when its drag starts. `axisOrigin` is the rendered
+     * position the gizmo axis passes through, when this is an axis drag.
+     */
+    function ensureRadioUnitSnapshot(
+      ru: RadioUnit,
+      axisOrigin: Cesium.Cartographic | null,
+    ): Extract<DragSnapshot, { kind: "radioUnit" }> {
+      const current = dragSnapshotRef.current;
+      if (current?.kind === "radioUnit" && current.id === ru.id) return current;
+      const height = Number.isFinite(ru.height) ? ru.height : 0;
+      const snapshot: DragSnapshot = {
+        kind: "radioUnit",
+        id: ru.id,
+        position: clonePosition(ru.position),
+        height,
+        rendered: axisOrigin ?? renderedCartographic(ru.position, height),
+      };
+      dragSnapshotRef.current = snapshot;
+      lastDragNotifyRef.current = 0;
+      return snapshot;
+    }
+
+    /**
+     * Snapshot of the UE when its drag starts, or null when the UE has
+     * neither a route sample nor a waypoint to anchor the drag to.
+     */
+    function ensureUserEquipmentSnapshot(
+      ue: UserEquipment,
+      axisOrigin: Cesium.Cartographic | null,
+    ): Extract<DragSnapshot, { kind: "userEquipment" }> | null {
+      const current = dragSnapshotRef.current;
+      if (current?.kind === "userEquipment" && current.id === ue.id) {
+        return current;
+      }
+      const anchor = userEquipmentAnchor(ue, getCurrentTimeIndex(viewer));
+      if (!anchor) return null;
+      const snapshot: DragSnapshot = {
+        kind: "userEquipment",
+        id: ue.id,
+        ue: {
+          ...ue,
+          positions: ue.positions.map((p) => ({
+            ...p,
+            position: clonePosition(p.position),
+          })),
+          waypoints: ue.waypoints.map((w) => ({
+            ...w,
+            position: clonePosition(w.position),
+          })),
+        },
+        anchor: clonePosition(anchor),
+        anchorGround: userEquipmentAnchorGround(ue, anchor),
+        rendered:
+          axisOrigin ??
+          renderedCartographic(
+            anchor,
+            Number.isFinite(ue.height) ? ue.height : 0,
+          ),
+      };
+      dragSnapshotRef.current = snapshot;
+      pendingUeDragRef.current = null;
+      lastDragNotifyRef.current = 0;
+      return snapshot;
+    }
+
+    /**
+     * Ground under a UE's drag anchor, on the same terrain-only surface a
+     * free drag follows under the cursor. A waypoint stores its ground. A
+     * route sample is an absolute height that includes any altitude above
+     * the ground, so its ground is read from the terrain. Null when the
+     * terrain tile there is not loaded yet: the sample's own height is not
+     * a ground height (an aerial sample would drop to the ground).
+     */
+    function userEquipmentAnchorGround(
+      ue: UserEquipment,
+      anchor: Position,
+    ): number | null {
+      if (ue.positions.length === 0) return anchor.terrainHeight ?? 0;
+      const terrain = viewer.scene.globe.getHeight(anchor.cartographic);
+      return terrain !== undefined && Number.isFinite(terrain) ? terrain : null;
+    }
+
+    /**
+     * Surface under the cursor for an RU drag: the first hit on the buildings
+     * tileset or the globe, ignoring entities (the dragged RU itself, other
+     * RUs/UEs, gizmo rings) and every other tileset such as vegetation. Falls
+     * back to the globe when the scene cannot ray-pick.
+     */
+    /**
+     * First surface (building roof or ground) along `ray`. Entities and every
+     * tileset other than the buildings are excluded, so an RU never mounts
+     * on its own model or on vegetation.
+     */
+    function pickSurfaceAlongRay(ray: Cesium.Ray): Cesium.Cartographic | null {
+      const scene = viewer.scene;
+      let hit: Cesium.Cartesian3 | undefined;
+      if (
+        scene.pickPositionSupported &&
+        typeof scene.pickFromRay === "function"
+      ) {
+        const exclude: unknown[] = [...viewer.entities.values];
+        for (const [id, tileset] of getLoadedTilesets()) {
+          if (id !== BUILDINGS_TILESET_ID) exclude.push(tileset);
+        }
+        try {
+          hit = scene.pickFromRay(ray, exclude)?.position;
+        } catch {
+          hit = undefined;
+        }
+      }
+      if (!hit) hit = scene.globe.pick(ray, scene);
+      return hit ? Cesium.Cartographic.fromCartesian(hit) : null;
+    }
+
+    function getSurfacePositionForDragging(
+      event: any,
+    ): Cesium.Cartographic | null {
+      const screenPos = event.endPosition ?? event.position;
+      if (!screenPos) return null;
+      const ray = viewer.camera.getPickRay(screenPos);
+      if (!ray) return null;
+      return pickSurfaceAlongRay(ray);
+    }
+
+    /**
+     * Put an RU's mount point back on the surface under it after a
+     * horizontal gizmo move, so an RU dragged over a building sits on its
+     * roof and one dragged off it sits on the ground. The surface is picked
+     * with a ray cast straight down from above the RU; the position is kept
+     * when nothing is hit.
+     */
+    function remountRadioUnitOnSurface(ruId: number) {
+      const ru = radioUnitManager.get(ruId);
+      if (!ru) return;
+      const c = ru.position.cartographic;
+      const top = Cesium.Cartesian3.fromRadians(
+        c.longitude,
+        c.latitude,
+        storedBaseHeight(ru.position) + REMOUNT_RAY_START_ABOVE_M,
+      );
+      const down = Cesium.Cartesian3.negate(
+        Cesium.Ellipsoid.WGS84.geodeticSurfaceNormal(
+          top,
+          new Cesium.Cartesian3(),
+        ),
+        new Cesium.Cartesian3(),
+      );
+      const surface = pickSurfaceAlongRay(new Cesium.Ray(top, down));
+      if (!surface) return;
+      radioUnitManager.update(ruId, {
+        position: {
+          cartographic: new Cesium.Cartographic(c.longitude, c.latitude, 0),
+          terrainHeight: surface.height,
+        },
+      });
+    }
+
     function handleObjectDragging(event: any) {
       const currentState = useViewerStore.getState();
       const draggingObject = currentState.draggingObject;
@@ -1048,12 +1267,15 @@ export const usePickingHandlers = ({
       if (!parsedEntity) return;
 
       let cartographic: Cesium.Cartographic;
+      /** Rendered position the axis line passes through (axis drags only). */
+      let axisOrigin: Cesium.Cartographic | null = null;
 
       if (draggingGizmoAxis) {
         const line = axisDragLineRef.current;
         if (!line) {
           return;
         }
+        axisOrigin = Cesium.Cartographic.fromCartesian(line.origin);
 
         const screenPos = event.endPosition ?? event.position;
         const startScreen = axisDragStartScreenRef.current;
@@ -1092,7 +1314,12 @@ export const usePickingHandlers = ({
           }
           didSelectOnThisDownRef.current = false;
         }
-        const c = getCursorPositionFastForDragging(event);
+        // An RU is mounted on whatever is under the cursor (building roof or
+        // ground); UEs and scatterers move on the terrain only.
+        const c =
+          parsedEntity === "radioUnit"
+            ? getSurfacePositionForDragging(event)
+            : getCursorPositionFastForDragging(event);
         if (!c) return;
         cartographic = c;
       }
@@ -1102,72 +1329,109 @@ export const usePickingHandlers = ({
         if (ruId == null) return;
         const ru = radioUnitManager.get(ruId);
         if (ru == null) return;
-        ru.position.cartographic = cartographic;
-        ru.position.terrainHeight = 0;
-      } else if (parsedEntity === "distributedUnit") {
-        const duId = extractDistributedUnitId(draggingObject.id);
-        if (duId == null) return;
-        const du = distributedUnitManager.get(duId);
-        if (du == null) return;
-        du.position.cartographic = cartographic;
-        du.position.terrainHeight = 0;
+        const snapshot = ensureRadioUnitSnapshot(ru, axisOrigin);
+
+        if (draggingGizmoAxis) {
+          // `cartographic` is on the axis line through the rendered antenna
+          // position. A horizontal move shifts the mount point (it is put
+          // back on the surface below when the drag ends); a vertical move
+          // changes the RU height above the mount point.
+          const delta = cartographicDelta(
+            snapshot.rendered,
+            cartographic,
+            draggingGizmoAxis,
+          );
+          radioUnitManager.update(
+            ruId,
+            translateRadioUnit(
+              { ...ru, position: snapshot.position, height: snapshot.height },
+              delta,
+              draggingGizmoAxis,
+            ),
+          );
+        } else {
+          // Free drag: the mount point sits on the picked surface (roof or
+          // ground), with no offset above it.
+          radioUnitManager.update(ruId, {
+            position: {
+              cartographic: new Cesium.Cartographic(
+                cartographic.longitude,
+                cartographic.latitude,
+                0,
+              ),
+              terrainHeight: cartographic.height,
+            },
+          });
+        }
       } else if (parsedEntity === "userEquipment") {
         const ueId = extractUserEquipmentId(draggingObject.id);
         if (ueId == null) return;
         const ue = userEquipmentManager.get(ueId);
-        if (ue == null) return;
-        if (ue.positions.length === 0) return;
-        const UE_ELLIPSOID_VERTICAL_RADIUS = 3.0;
-        const timeIdx = getCurrentTimeIndex(viewer);
-        let posEntry = ue.positions.find((p) => p.timeIdx === timeIdx);
-        if (!posEntry) {
-          const ref = ue.positions[0];
-          const refPos = ref?.position;
-          posEntry = {
-            timeIdx,
-            position: {
-              cartographic: refPos
-                ? new Cesium.Cartographic(
-                    refPos.cartographic.longitude,
-                    refPos.cartographic.latitude,
-                    refPos.cartographic.height + (refPos.terrainHeight ?? 0),
-                  )
-                : new Cesium.Cartographic(
-                    cartographic.longitude,
-                    cartographic.latitude,
-                    cartographic.height + UE_ELLIPSOID_VERTICAL_RADIUS,
-                  ),
-              terrainHeight: refPos?.terrainHeight ?? 0,
-            },
+        if (ue == null || !userEquipmentManager.canDrag(ueId)) {
+          // The UE stopped being draggable mid-drag (e.g. a reload replaced
+          // it with a procedural UE): drop the unpublished move so LEFT_UP
+          // does not write it onto the new UE.
+          pendingUeDragRef.current = null;
+          return;
+        }
+        const snapshot = ensureUserEquipmentSnapshot(ue, axisOrigin);
+        if (!snapshot) return;
+
+        let translated: Pick<UserEquipment, "positions" | "waypoints">;
+        if (draggingGizmoAxis) {
+          // Axis move: the displacement of the rendered reception point along
+          // the arrow; a vertical move raises the altitude offset.
+          const delta = cartographicDelta(
+            snapshot.rendered,
+            cartographic,
+            draggingGizmoAxis,
+          );
+          translated = translateUserEquipment(snapshot.ue, delta, "offset");
+        } else {
+          // Free drag: the ground position follows the cursor; every
+          // position shifts by the change in ground height, so heights above
+          // the ground are kept. If the anchor's ground was not loaded when
+          // the drag began, try again; failing that, take the ground under
+          // the cursor now, so the UE keeps its height instead of jumping.
+          if (snapshot.anchorGround === null) {
+            snapshot.anchorGround =
+              userEquipmentAnchorGround(snapshot.ue, snapshot.anchor) ??
+              cartographic.height;
+          }
+          const delta = {
+            dLon:
+              cartographic.longitude - snapshot.anchor.cartographic.longitude,
+            dLat: cartographic.latitude - snapshot.anchor.cartographic.latitude,
+            dHeight: cartographic.height - snapshot.anchorGround,
           };
-          ue.positions.push(posEntry);
-          ue.positions.sort((a, b) => a.timeIdx - b.timeIdx);
+          translated = translateUserEquipment(snapshot.ue, delta, "terrain");
         }
-        const terrainH =
-          posEntry.position.terrainHeight ?? UE_ELLIPSOID_VERTICAL_RADIUS;
-        const fullHeight = cartographic.height + terrainH;
-        posEntry.position.cartographic = new Cesium.Cartographic(
-          cartographic.longitude,
-          cartographic.latitude,
-          fullHeight,
+
+        // Track the cursor every frame with a constant position at the
+        // rendered (reception point) height; the layer rebuilds the real
+        // position property from the manager when it is notified.
+        const anchorNow = userEquipmentAnchor(
+          { ...snapshot.ue, ...translated },
+          getCurrentTimeIndex(viewer),
         );
-        posEntry.position.terrainHeight = 0;
-        if (!savedPositionPropertyRef.current) {
-          savedPositionPropertyRef.current = draggingObject.position;
+        if (anchorNow) {
+          if (!savedPositionPropertyRef.current) {
+            savedPositionPropertyRef.current = draggingObject.position;
+          }
+          draggingObject.position = new Cesium.ConstantPositionProperty(
+            Cesium.Cartesian3.fromRadians(
+              anchorNow.cartographic.longitude,
+              anchorNow.cartographic.latitude,
+              storedBaseHeight(anchorNow) + snapshot.ue.height,
+            ),
+          );
+          getHighlightManager(viewer)?.highlightObject(
+            draggingObject as any,
+            false,
+          );
         }
-        const cartesian = Cesium.Cartesian3.fromRadians(
-          cartographic.longitude,
-          cartographic.latitude,
-          fullHeight,
-        );
-        draggingObject.position = new Cesium.ConstantPositionProperty(
-          cartesian,
-        );
-        getHighlightManager(viewer)?.highlightObject(
-          draggingObject as any,
-          false,
-        );
-        viewer.scene.requestRender();
+        pendingUeDragRef.current = { id: ueId, ...translated };
+        publishDragState(false);
       } else if (parsedEntity === "scatterer") {
         const scId = extractScattererId(draggingObject.id);
         if (scId == null) return;
@@ -1199,7 +1463,11 @@ export const usePickingHandlers = ({
       if (Cesium.defined(pickedObject)) {
         if (
           isCesium3DTileFeature(pickedObject) &&
-          pickedObject.tileset?._selectable === false
+          (
+            pickedObject.tileset as Cesium.Cesium3DTileset & {
+              _selectable?: boolean;
+            }
+          )?._selectable === false
         ) {
           clearHover();
           return;

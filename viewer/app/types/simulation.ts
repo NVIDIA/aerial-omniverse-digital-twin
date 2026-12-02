@@ -47,6 +47,11 @@ export interface ScenarioParams {
   maxDynamicRangeDB: number;
   maxVisibleRayPaths: number;
   raysSparsity: number;
+  /**
+   * Share (1-100 %) of the database's rays drawn. A ray load pulls this share
+   * into memory; a higher value needs a reload.
+   */
+  rayDisplayPercent: number;
   raysWidth: number; // cm
 
   // User Equipments

@@ -7,7 +7,6 @@
  * Base layer configuration for Cesium imagery providers
  *
  * LICENSE SUMMARY:
- * - Sentinel-2 (EOX): CC BY-NC-SA 4.0 - Free for non-commercial use
  * - CARTO basemaps: Free with attribution (OSM + CARTO)
  * - OpenStreetMap: ODbL - Free with attribution
  */
@@ -15,37 +14,15 @@
 export interface BaseLayerConfig {
   id: string;
   name: string;
-  type: "wmts" | "url" | "osm" | "ion";
+  type: "url" | "osm" | "ion";
   url: string;
   subdomains?: string[];
   credit: string;
   maximumLevel: number;
   ionAssetId?: number;
-  // For WMTS providers
-  layer?: string;
-  style?: string;
-  format?: string;
-  tileMatrixSetID?: string;
 }
 
 export const BASE_LAYERS: BaseLayerConfig[] = [
-  // Sentinel-2 cloudless 2024 layer from EOX (Web Mercator 3857)
-  // Source: https://tiles.maps.eox.at/wmts/1.0.0/WMTSCapabilities.xml
-  // License: CC BY-NC-SA 4.0 (Non-commercial use only)
-  // For commercial use, see: https://cloudless.eox.at
-  {
-    id: "sentinel2",
-    name: "Sentinel-2 Satellite",
-    type: "wmts",
-    url: "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/GoogleMapsCompatible/{TileMatrix}/{TileRow}/{TileCol}.jpg",
-    layer: "s2cloudless-2024_3857",
-    style: "default",
-    format: "image/jpeg",
-    tileMatrixSetID: "GoogleMapsCompatible",
-    credit:
-      "Sentinel-2 cloudless - https://s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data 2024) | CC BY-NC-SA 4.0",
-    maximumLevel: 14,
-  },
   // CARTO Basemaps - Free with attribution
   // License: Free to use, data from OpenStreetMap (ODbL)
   // Source: https://carto.com/basemaps/

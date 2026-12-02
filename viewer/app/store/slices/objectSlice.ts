@@ -75,7 +75,6 @@ function computeConvexHull(points: LatLonHeight[]): LatLonHeight[] {
  */
 export type CreatableEntityType =
   | "radioUnit"
-  | "distributedUnit"
   | "userEquipment"
   | "panel"
   | "spawnZone"
@@ -374,7 +373,10 @@ export const createObjectSlice = (
   },
   setHoveredObject: (object) => set({ hoveredObject: object }),
   startEditingWaypoints: (id: number) => {
-    const waypoints = userEquipmentManager.get(id)?.waypoints ?? [];
+    const ue = userEquipmentManager.get(id);
+    // Procedural UEs follow a generated route; their waypoints are read-only.
+    if (!ue || !ue.isManual) return;
+    const waypoints = ue.waypoints;
     const existingPoints = waypoints.map((w) => ({
       lat: Cesium.Math.toDegrees(w.position.cartographic.latitude),
       lon: Cesium.Math.toDegrees(w.position.cartographic.longitude),
@@ -408,6 +410,21 @@ export const createObjectSlice = (
   },
   commitWaypoints: () => {
     const state = _get() as ObjectSlice;
+    // The UE may have been replaced by a procedural one (a reload) since the
+    // edit began; its generated route is read-only, so drop the edit. This
+    // runs before the empty-points check so Done always leaves edit mode.
+    if (
+      state.waypointEditingId !== null &&
+      userEquipmentManager.isProcedural(state.waypointEditingId)
+    ) {
+      set({
+        waypointEditingId: null,
+        waypointEditingPoints: [],
+        creatingEntityType: null,
+        addingObject: false,
+      });
+      return;
+    }
     if (state.waypointEditingPoints.length === 0) return;
     const existingWaypoints =
       userEquipmentManager.get(state.waypointEditingId!)?.waypoints ?? [];

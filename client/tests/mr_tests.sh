@@ -24,7 +24,7 @@ echo ""
 
 # ---- Step 2: Python import smoke tests ----
 echo "--- Step 2: Python import smoke tests ---"
-PYTHONPATH="${BUILD_DIR}:${BUILD_DIR}/config" python3 -c "import dt_client; print('  dt_client import: OK')"
+PYTHONPATH="${BUILD_DIR}:${BUILD_DIR}/config" python3 -c "import aodt_client; print('  aodt_client import: OK')"
 PYTHONPATH="${BUILD_DIR}:${BUILD_DIR}/config" python3 -c "import _config; print('  _config import: OK')"
 echo "Python imports: PASSED"
 echo ""

@@ -10,7 +10,7 @@ import { RightSidebar } from "@/components/ui/RightSidebar";
 import { Timeline } from "@/components/ui/Timeline";
 import { useViewerStore } from "@/store/viewerStore";
 import { SIDEBAR_WIDTH_PX, RIGHT_SIDEBAR_WIDTH_PX } from "@/constants";
-import { minioClient } from "@/services/database";
+import { s3Client } from "@/services/database";
 import { useEffect, useState } from "react";
 
 export default function ViewerPage() {
@@ -24,7 +24,7 @@ export default function ViewerPage() {
 
   useEffect(() => {
     const checkConnection = () => {
-      setIsConnected(minioClient.isConnected());
+      setIsConnected(s3Client.isConnected());
     };
 
     checkConnection();

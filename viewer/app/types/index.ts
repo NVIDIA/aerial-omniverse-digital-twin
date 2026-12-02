@@ -14,7 +14,6 @@ export type {
   TimeIndexedPosition,
   TimeIndexedOrientation,
   RadioUnit,
-  DistributedUnit,
   Scatterer,
   UserEquipment,
   Raypath,

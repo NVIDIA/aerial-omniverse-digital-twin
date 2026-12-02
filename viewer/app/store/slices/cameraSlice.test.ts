@@ -132,5 +132,36 @@ describe("cameraSlice", () => {
       // Verify flyTo was called (implementation details may vary)
       expect(mockViewer.entities.getById).toHaveBeenCalledWith("test-entity");
     });
+
+    it("should sample a time-varying position at the clock's JulianDate", () => {
+      // Stands in for a Cesium.JulianDate; only its identity matters here.
+      const currentTime = { dayNumber: 2460000, secondsOfDay: 0 };
+      const sampledPosition = { x: 6378137, y: 0, z: 0 };
+      const mockEntity = {
+        id: "scatterer-1",
+        position: { getValue: vi.fn(() => sampledPosition) },
+      };
+      const mockCamera = {
+        flyTo: vi.fn(),
+        position: { x: 6379137, y: 0, z: 0 },
+      };
+      const mockViewer = {
+        entities: {
+          getById: vi.fn(() => mockEntity),
+        },
+        camera: mockCamera,
+        clock: { currentTime },
+      };
+      mockGet.mockReturnValue({ cesiumViewer: mockViewer });
+
+      slice.zoomTo("scatterer-1");
+
+      // The JulianDate object itself must be passed, not its string form:
+      // SampledPositionProperty.getValue(string) returns an arbitrary sample,
+      // which zoomed to a point away from a moving scatterer (NVBug 6824567).
+      expect(mockEntity.position.getValue).toHaveBeenCalledTimes(1);
+      expect(mockEntity.position.getValue).toHaveBeenCalledWith(currentTime);
+      expect(mockCamera.flyTo).toHaveBeenCalledTimes(1);
+    });
   });
 });

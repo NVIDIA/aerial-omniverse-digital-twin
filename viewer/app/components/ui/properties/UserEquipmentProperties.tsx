@@ -3,13 +3,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
+import { NumberInput } from "@/components/ui/NumberInput";
 import { useViewerStore } from "../../../store/viewerStore";
 import type { TimeIndexedPosition, Waypoint } from "../../../store/types";
 import * as Cesium from "cesium";
 import { getEntityIdByType } from "@/services/cesium";
 import { usePanels, useUserEquipments } from "@/hooks/entities";
 import { userEquipmentManager } from "~/managers/userEquipmentManager";
+import { useGroundHeights } from "./useGroundHeights";
+
+type UEPosition = TimeIndexedPosition["position"];
+
+/** Height above the WGS84 ellipsoid (offset plus the terrain it is based on). */
+const absoluteHeight = (position: UEPosition) =>
+  position.cartographic.height + (position.terrainHeight ?? 0);
 
 export const UserEquipmentProperties: React.FC = () => {
   const {
@@ -41,6 +49,61 @@ export const UserEquipmentProperties: React.FC = () => {
 
   // Extract UE ID from selected object if it's a UE entity
   const selectedUEId = getEntityIdByType(selectedObject, "ue");
+
+  const getPagination = (ueId: number) =>
+    paginationState.get(ueId) || {
+      currentPage: 1,
+      itemsPerPage: DEFAULT_ITEMS_PER_PAGE,
+    };
+
+  // Ground heights are only needed for the selected (expanded) UE: its first
+  // position, its waypoints and the visible page of its route table.
+  const selectedPositions =
+    selectedUEId !== null ? positionDataMap.get(selectedUEId) : undefined;
+  const selectedWaypoints =
+    selectedUEId !== null
+      ? userEquipmentManager.getWaypoints(selectedUEId)
+      : undefined;
+  const selectedPagination =
+    selectedUEId !== null ? getPagination(selectedUEId) : undefined;
+  const selectedPageStart = selectedPagination
+    ? (selectedPagination.currentPage - 1) * selectedPagination.itemsPerPage
+    : 0;
+  const selectedPageSize = selectedPagination?.itemsPerPage ?? 0;
+  const groundPoints = useMemo(() => {
+    const points: UEPosition[] = [];
+    if (selectedPositions && selectedPositions.length > 0) {
+      points.push(selectedPositions[0].position);
+      for (const p of selectedPositions.slice(
+        selectedPageStart,
+        selectedPageStart + selectedPageSize,
+      )) {
+        points.push(p.position);
+      }
+    }
+    for (const wp of selectedWaypoints ?? []) points.push(wp.position);
+    return points.map((p) => ({
+      lon: p.cartographic.longitude,
+      lat: p.cartographic.latitude,
+    }));
+  }, [
+    selectedPositions,
+    selectedWaypoints,
+    selectedPageStart,
+    selectedPageSize,
+  ]);
+  const groundHeightAt = useGroundHeights(groundPoints);
+
+  /** Height above the globe terrain, or "—" while the terrain is unknown. */
+  const formatAboveTerrain = (position: UEPosition) => {
+    const ground = groundHeightAt(
+      position.cartographic.longitude,
+      position.cartographic.latitude,
+    );
+    return ground === undefined
+      ? "—"
+      : (absoluteHeight(position) - ground).toFixed(2);
+  };
 
   // Load position data for all user equipments when component mounts
   useEffect(() => {
@@ -107,6 +170,32 @@ export const UserEquipmentProperties: React.FC = () => {
             const isSelected = selectedUEId === ue.id;
             const positions = positionDataMap.get(ue.id) || [];
             const waypoints = userEquipmentManager.getWaypoints(ue.id) || [];
+
+            // The position the UE starts from. Authored waypoints are what
+            // the YAML carries, so a UE that has them is edited through its
+            // first waypoint; otherwise the first simulated sample is shown.
+            const anchorIsWaypoint = ue.waypoints.length > 0;
+            const anchorPosition: UEPosition | undefined = anchorIsWaypoint
+              ? ue.waypoints[0].position
+              : positions[0]?.position;
+            const setAnchorPosition = (position: UEPosition) => {
+              // Read the UE as it is now: a reload may have replaced it since
+              // this render. A procedural UE's route is generated and
+              // read-only.
+              const current = userEquipmentManager.get(ue.id);
+              if (!current?.isManual) return;
+              if (current.waypoints.length > 0) {
+                userEquipmentManager.updateWaypoint(current.id, 0, {
+                  position,
+                });
+              } else if (current.positions.length > 0) {
+                const newPositions = [...current.positions];
+                newPositions[0] = { ...newPositions[0], position };
+                userEquipmentManager.update(ue.id, {
+                  positions: newPositions,
+                });
+              }
+            };
 
             return (
               <div
@@ -221,43 +310,36 @@ export const UserEquipmentProperties: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Position (first position only) */}
-                    {positions.length > 0 && (
+                    {/* Start position: the first waypoint when the UE has
+                        authored waypoints (what the YAML carries), else the
+                        first simulated route sample. */}
+                    {anchorPosition && (
                       <div className="grid grid-cols-[2fr_2fr_1fr] gap-3">
                         <div>
                           <label className="block text-xs text-gray-400 mb-1">
                             Lat [°]
                           </label>
                           <input
-                            key={positions[0].position.cartographic.latitude}
+                            disabled={!ue.isManual}
+                            key={anchorPosition.cartographic.latitude}
                             type="number"
                             step="0.000001"
                             className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
                             defaultValue={Cesium.Math.toDegrees(
-                              positions[0].position.cartographic.latitude,
+                              anchorPosition.cartographic.latitude,
                             ).toFixed(6)}
-                            onBlur={(e) => {
-                              const newPositions = [...ue.positions];
-                              const first = newPositions[0];
-                              if (first) {
-                                newPositions[0] = {
-                                  ...first,
-                                  position: {
-                                    ...first.position,
-                                    cartographic: new Cesium.Cartographic(
-                                      first.position.cartographic.longitude,
-                                      Cesium.Math.toRadians(
-                                        Number(e.target.value) || 0,
-                                      ),
-                                      first.position.cartographic.height,
-                                    ),
-                                  },
-                                };
-                                userEquipmentManager.update(ue.id, {
-                                  positions: newPositions,
-                                });
-                              }
-                            }}
+                            onBlur={(e) =>
+                              setAnchorPosition({
+                                ...anchorPosition,
+                                cartographic: new Cesium.Cartographic(
+                                  anchorPosition.cartographic.longitude,
+                                  Cesium.Math.toRadians(
+                                    Number(e.target.value) || 0,
+                                  ),
+                                  anchorPosition.cartographic.height,
+                                ),
+                              })
+                            }
                           />
                         </div>
                         <div>
@@ -265,32 +347,62 @@ export const UserEquipmentProperties: React.FC = () => {
                             Lon [°]
                           </label>
                           <input
-                            key={positions[0].position.cartographic.longitude}
+                            disabled={!ue.isManual}
+                            key={anchorPosition.cartographic.longitude}
                             type="number"
                             step="0.000001"
                             className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
                             defaultValue={Cesium.Math.toDegrees(
-                              positions[0].position.cartographic.longitude,
+                              anchorPosition.cartographic.longitude,
                             ).toFixed(6)}
-                            onBlur={(e) => {
-                              const newPositions = [...ue.positions];
-                              const first = newPositions[0];
-                              if (first) {
-                                newPositions[0] = {
-                                  ...first,
-                                  position: {
-                                    ...first.position,
-                                    cartographic: new Cesium.Cartographic(
-                                      Cesium.Math.toRadians(
-                                        Number(e.target.value) || 0,
-                                      ),
-                                      first.position.cartographic.latitude,
-                                      first.position.cartographic.height,
-                                    ),
-                                  },
-                                };
-                                userEquipmentManager.update(ue.id, {
-                                  positions: newPositions,
+                            onBlur={(e) =>
+                              setAnchorPosition({
+                                ...anchorPosition,
+                                cartographic: new Cesium.Cartographic(
+                                  Cesium.Math.toRadians(
+                                    Number(e.target.value) || 0,
+                                  ),
+                                  anchorPosition.cartographic.latitude,
+                                  anchorPosition.cartographic.height,
+                                ),
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {anchorPosition && (
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs text-gray-400 mb-1">
+                            Alt above WGS84 ellipsoid [m]
+                          </label>
+                          <input
+                            disabled={!ue.isManual}
+                            type="number"
+                            step="0.01"
+                            className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
+                            value={absoluteHeight(anchorPosition).toFixed(2)}
+                            onChange={(e) => {
+                              const newAlt = Number(e.target.value) || 0;
+                              if (anchorIsWaypoint) {
+                                // A waypoint keeps its altitude offset; the
+                                // ground it is measured from absorbs the change.
+                                setAnchorPosition({
+                                  ...anchorPosition,
+                                  terrainHeight:
+                                    newAlt - anchorPosition.cartographic.height,
+                                });
+                              } else {
+                                const terrainHeight =
+                                  anchorPosition.terrainHeight ?? 0;
+                                setAnchorPosition({
+                                  ...anchorPosition,
+                                  cartographic: new Cesium.Cartographic(
+                                    anchorPosition.cartographic.longitude,
+                                    anchorPosition.cartographic.latitude,
+                                    newAlt - terrainHeight,
+                                  ),
                                 });
                               }
                             }}
@@ -298,40 +410,11 @@ export const UserEquipmentProperties: React.FC = () => {
                         </div>
                         <div>
                           <label className="block text-xs text-gray-400 mb-1">
-                            Alt [m]
+                            Alt above terrain [m]
                           </label>
-                          <input
-                            type="number"
-                            step="0.1"
-                            className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
-                            value={(
-                              positions[0].position.cartographic.height +
-                              positions[0].position.terrainHeight
-                            ).toFixed(1)}
-                            onChange={(e) => {
-                              const newPositions = [...ue.positions];
-                              const first = newPositions[0];
-                              if (first) {
-                                const newAlt = Number(e.target.value) || 0;
-                                const terrainHeight =
-                                  first.position.terrainHeight ?? 0;
-                                newPositions[0] = {
-                                  ...first,
-                                  position: {
-                                    ...first.position,
-                                    cartographic: new Cesium.Cartographic(
-                                      first.position.cartographic.longitude,
-                                      first.position.cartographic.latitude,
-                                      newAlt - terrainHeight,
-                                    ),
-                                  },
-                                };
-                                userEquipmentManager.update(ue.id, {
-                                  positions: newPositions,
-                                });
-                              }
-                            }}
-                          />
+                          <div className="text-white font-mono text-xs bg-gray-800 px-2 py-1 rounded">
+                            {formatAboveTerrain(anchorPosition)}
+                          </div>
                         </div>
                       </div>
                     )}
@@ -365,24 +448,20 @@ export const UserEquipmentProperties: React.FC = () => {
                     </div>
 
                     {/* Technical Parameters */}
-                    <div
-                      className="grid gap-3"
-                      style={{ gridTemplateColumns: "1fr 1fr 80px" }}
-                    >
+                    <div className="grid grid-cols-3 gap-3">
                       <div>
                         <label className="block text-xs text-gray-400 mb-1">
                           Radiated Power [dBm]
                         </label>
-                        <input
-                          type="number"
+                        <NumberInput
                           step="0.1"
                           min="-20"
-                          max="80"
+                          max="60"
                           className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
                           value={ue.radiatedPower}
                           onChange={(e) =>
                             userEquipmentManager.update(ue.id, {
-                              radiatedPower: parseFloat(e.target.value) || 0,
+                              radiatedPower: e.target.valueAsNumber,
                             })
                           }
                         />
@@ -391,8 +470,7 @@ export const UserEquipmentProperties: React.FC = () => {
                         <label className="block text-xs text-gray-400 mb-1">
                           Mechanical Tilt [°]
                         </label>
-                        <input
-                          type="number"
+                        <NumberInput
                           step="1"
                           min="0"
                           max="360"
@@ -406,29 +484,25 @@ export const UserEquipmentProperties: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-xs text-gray-400 mb-1">
-                          Height [m]
+                        <label
+                          className="block text-xs text-gray-400 mb-1"
+                          title="Height of the UE's reception point (antenna) above its route position. The simulator applies its own UE height, so this value is read-only and reflects the last simulation."
+                        >
+                          Reception point height [m]
                         </label>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0"
-                          max="10"
-                          className="w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono"
-                          value={ue.height}
-                          onChange={(e) =>
-                            userEquipmentManager.update(ue.id, {
-                              height: parseFloat(e.target.value) || 0,
-                            })
-                          }
-                        />
+                        <div className="text-white font-mono text-xs bg-gray-800 px-2 py-1 rounded">
+                          {Number(ue.height).toFixed(2)}
+                        </div>
                       </div>
                     </div>
 
                     {/* Waypoints */}
                     {(() => {
                       const inputCls =
-                        "w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono";
+                        "w-full text-xs bg-gray-800 border border-gray-700 rounded px-2 py-1 text-white font-mono disabled:text-gray-400 disabled:cursor-not-allowed";
+                      // A procedural UE's route is generated by the mobility
+                      // model, so its waypoints are shown read-only.
+                      const waypointsEditable = ue.isManual;
                       return (
                         <div className="space-y-1">
                           <div className="flex items-center justify-between">
@@ -469,6 +543,13 @@ export const UserEquipmentProperties: React.FC = () => {
                                   Cancel
                                 </button>
                               </div>
+                            ) : !waypointsEditable ? (
+                              <span
+                                className="text-xs text-gray-500"
+                                title="Waypoints of procedural UEs are generated by the mobility model and cannot be edited."
+                              >
+                                Read-only
+                              </span>
                             ) : (
                               <button
                                 onClick={() => startEditingWaypoints(ue.id)}
@@ -479,7 +560,10 @@ export const UserEquipmentProperties: React.FC = () => {
                               </button>
                             )}
                           </div>
-                          <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                          <fieldset
+                            disabled={!waypointsEditable}
+                            className="min-w-0 space-y-2 max-h-64 overflow-y-auto pr-0.5"
+                          >
                             {waypoints.map((wp, wpIndex) => (
                               <div
                                 key={wp.id}
@@ -490,30 +574,32 @@ export const UserEquipmentProperties: React.FC = () => {
                                   <span className="text-xs font-medium text-gray-300">
                                     Waypoint {wp.id}
                                   </span>
-                                  <button
-                                    onClick={() =>
-                                      userEquipmentManager.removeWaypoint(
-                                        ue.id,
-                                        wpIndex,
-                                      )
-                                    }
-                                    className="text-gray-500 hover:text-red-400 transition-colors"
-                                    title="Remove waypoint"
-                                  >
-                                    <svg
-                                      className="w-3.5 h-3.5"
-                                      fill="none"
-                                      stroke="currentColor"
-                                      viewBox="0 0 24 24"
+                                  {waypointsEditable && (
+                                    <button
+                                      onClick={() =>
+                                        userEquipmentManager.removeWaypoint(
+                                          ue.id,
+                                          wpIndex,
+                                        )
+                                      }
+                                      className="text-gray-500 hover:text-red-400 transition-colors"
+                                      title="Remove waypoint"
                                     >
-                                      <path
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        strokeWidth={2}
-                                        d="M6 18L18 6M6 6l12 12"
-                                      />
-                                    </svg>
-                                  </button>
+                                      <svg
+                                        className="w-3.5 h-3.5"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        viewBox="0 0 24 24"
+                                      >
+                                        <path
+                                          strokeLinecap="round"
+                                          strokeLinejoin="round"
+                                          strokeWidth={2}
+                                          d="M6 18L18 6M6 6l12 12"
+                                        />
+                                      </svg>
+                                    </button>
+                                  )}
                                 </div>
                                 {/* Position row */}
                                 <div className="grid grid-cols-3 gap-2">
@@ -589,15 +675,26 @@ export const UserEquipmentProperties: React.FC = () => {
                                       }}
                                     />
                                   </div>
+                                </div>
+                                {/* Altitude row */}
+                                <div className="grid grid-cols-2 gap-2">
                                   <div>
                                     <label className="block text-xs text-gray-400 mb-1">
-                                      Alt [m]
+                                      Alt above WGS84 ellipsoid [m]
                                     </label>
                                     <input
+                                      // Keyed on the value so edits made
+                                      // elsewhere (e.g. the offset slider)
+                                      // refresh the field.
+                                      key={absoluteHeight(wp.position).toFixed(
+                                        2,
+                                      )}
                                       type="number"
-                                      step="0.00001"
+                                      step="0.01"
                                       className={inputCls}
-                                      defaultValue={wp.position.terrainHeight}
+                                      defaultValue={absoluteHeight(
+                                        wp.position,
+                                      ).toFixed(2)}
                                       onBlur={(e) => {
                                         const alt = parseFloat(e.target.value);
                                         if (!isNaN(alt))
@@ -607,12 +704,25 @@ export const UserEquipmentProperties: React.FC = () => {
                                             {
                                               position: {
                                                 ...wp.position,
-                                                terrainHeight: alt,
+                                                // The offset is kept; the
+                                                // base absorbs the change.
+                                                terrainHeight:
+                                                  alt -
+                                                  wp.position.cartographic
+                                                    .height,
                                               },
                                             },
                                           );
                                       }}
                                     />
+                                  </div>
+                                  <div>
+                                    <label className="block text-xs text-gray-400 mb-1">
+                                      Alt above terrain [m]
+                                    </label>
+                                    <div className="text-white font-mono text-xs bg-gray-800 px-2 py-1 rounded">
+                                      {formatAboveTerrain(wp.position)}
+                                    </div>
                                   </div>
                                 </div>
                                 <div>
@@ -664,8 +774,7 @@ export const UserEquipmentProperties: React.FC = () => {
                                     <label className="block text-xs text-gray-400 mb-1">
                                       Speed [m/s]
                                     </label>
-                                    <input
-                                      type="number"
+                                    <NumberInput
                                       step="0.1"
                                       min="0"
                                       className={inputCls}
@@ -685,8 +794,7 @@ export const UserEquipmentProperties: React.FC = () => {
                                     <label className="block text-xs text-gray-400 mb-1">
                                       Stop [s]
                                     </label>
-                                    <input
-                                      type="number"
+                                    <NumberInput
                                       step="0.1"
                                       min="0"
                                       className={inputCls}
@@ -725,7 +833,7 @@ export const UserEquipmentProperties: React.FC = () => {
                                 </div>
                               </div>
                             ))}
-                          </div>
+                          </fieldset>
                         </div>
                       );
                     })()}
@@ -733,10 +841,7 @@ export const UserEquipmentProperties: React.FC = () => {
                     {/* Route Positions Table */}
                     {positions.length > 0 &&
                       (() => {
-                        const pagination = paginationState.get(ue.id) || {
-                          currentPage: 1,
-                          itemsPerPage: DEFAULT_ITEMS_PER_PAGE,
-                        };
+                        const pagination = getPagination(ue.id);
                         const totalPages = Math.ceil(
                           positions.length / pagination.itemsPerPage,
                         );
@@ -798,10 +903,11 @@ export const UserEquipmentProperties: React.FC = () => {
                               <div className="max-h-64 overflow-y-auto">
                                 <table className="w-full text-xs table-fixed">
                                   <colgroup>
-                                    <col style={{ width: "15%" }} />
-                                    <col style={{ width: "31%" }} />
-                                    <col style={{ width: "31%" }} />
-                                    <col style={{ width: "23%" }} />
+                                    <col style={{ width: "12%" }} />
+                                    <col style={{ width: "22%" }} />
+                                    <col style={{ width: "22%" }} />
+                                    <col style={{ width: "22%" }} />
+                                    <col style={{ width: "22%" }} />
                                   </colgroup>
                                   <thead className="bg-gray-800 sticky top-0">
                                     <tr className="text-gray-400">
@@ -815,7 +921,10 @@ export const UserEquipmentProperties: React.FC = () => {
                                         Lat [°]
                                       </th>
                                       <th className="px-2 py-1.5 text-right font-medium">
-                                        Alt (m)
+                                        Alt ellipsoid (m)
+                                      </th>
+                                      <th className="px-2 py-1.5 text-right font-medium">
+                                        Alt terrain (m)
                                       </th>
                                     </tr>
                                   </thead>
@@ -841,8 +950,13 @@ export const UserEquipmentProperties: React.FC = () => {
                                           ).toFixed(6)}
                                         </td>
                                         <td className="px-2 py-1 text-right text-gray-300 font-mono">
-                                          {position.position.cartographic.height.toFixed(
-                                            2,
+                                          {absoluteHeight(
+                                            position.position,
+                                          ).toFixed(2)}
+                                        </td>
+                                        <td className="px-2 py-1 text-right text-gray-300 font-mono">
+                                          {formatAboveTerrain(
+                                            position.position,
                                           )}
                                         </td>
                                       </tr>

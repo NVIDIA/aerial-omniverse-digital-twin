@@ -1,0 +1,16 @@
+# Build context filter for Dockerfile.runtime (per-Dockerfile ignore, BuildKit).
+# The context is this directory (sim/) — self-contained; mobility is consumed
+# as a prebuilt wheel staged into mobility_dist/, not a sibling-directory COPY.
+
+# Heavy build/cache directories
+build/
+build.*/
+logs/
+**/__pycache__/
+**/*.pyc
+**/.git/
+
+# Local dev files
+**/*.egg-info/
+**/.pytest_cache/
+**/.mypy_cache/

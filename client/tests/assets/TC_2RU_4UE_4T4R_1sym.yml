@@ -6,7 +6,6 @@ db:
   db_host: clickhouse
   db_port: 9000
   opt_in_tables:
-  - telemetry
   - raypaths
   - cfrs
   - cirs
@@ -21,24 +20,24 @@ db:
       nessie_ref: main
     max_workers: 2
     s3_configs:
-    - access_key: minioadmin
+    - access_key: aodtadmin
       bucket: aerial-data
-      endpoint_url: http://minio:9000
+      endpoint_url: http://local-s3:9000
       nodes:
       - node1
-      provider: minio
+      provider: s3compatible
       region: us-east-1
-      secret_key: minioadmin
+      secret_key: aodtadmin
       use_ssl: false
     timesteps_per_file: 5
     verify_exports: true
   s3_config:
-    access_key: minioadmin
+    access_key: aodtadmin
     bucket: aerial-data
-    endpoint_url: http://minio:9000
-    provider: minio
+    endpoint_url: http://local-s3:9000
+    provider: s3compatible
     region: us-east-1
-    secret_key: minioadmin
+    secret_key: aodtadmin
   sim_id: em_cicd_e2e_test
 gis:
   scene:
@@ -47,24 +46,6 @@ gis:
     active: false
     geojson: []
 sim:
-  DUs:
-    add:
-    - id: 1
-      position:
-        pos:
-          x: 0.0
-          'y': 0.0
-          z: 100.0
-    default: test_data/assets/du.json
-    update:
-    - attributes:
-        aerial_du_fft_size: 4096
-        aerial_du_max_channel_bandwidth: 100.0
-        aerial_du_num_antennas: 4
-        aerial_du_reference_freq: 3600.0
-        aerial_du_subcarrier_spacing: 30.0
-      ids:
-      - 1
   Materials:
     default: test_data/assets/materials.json
   Panels:
@@ -121,24 +102,24 @@ sim:
     update:
     - attributes:
         aerial_gnb_carrier_freq: 3600.0
-        aerial_gnb_du_id: 1
-        aerial_gnb_du_manual_assign: true
+        aerial_gnb_fft_size: 4096
         aerial_gnb_height: 2.5
         aerial_gnb_mech_azimuth: 250.0
         aerial_gnb_mech_tilt: 0.0
         aerial_gnb_panel_type: 2
         aerial_gnb_radiated_power: 43.0
+        aerial_gnb_subcarrier_spacing: 30.0
       ids:
       - 2
     - attributes:
         aerial_gnb_carrier_freq: 3600.0
-        aerial_gnb_du_id: 1
-        aerial_gnb_du_manual_assign: true
+        aerial_gnb_fft_size: 4096
         aerial_gnb_height: 2.5
         aerial_gnb_mech_azimuth: 60.0
         aerial_gnb_mech_tilt: 0.0
         aerial_gnb_panel_type: 2
         aerial_gnb_radiated_power: 43.0
+        aerial_gnb_subcarrier_spacing: 30.0
       ids:
       - 1
   Scatterers:
@@ -156,7 +137,6 @@ sim:
         sim_enable_wideband: true
         sim_gnb_panel_type: 2
         sim_interval: 0.0
-        sim_is_full: true
         sim_is_seeded: true
         sim_samples_per_slot: 1
         sim_seed: 100
@@ -206,7 +186,6 @@ sim:
     default: test_data/assets/ue.json
     update:
     - attributes:
-        aerial_ue_bler_target: 0.1
         aerial_ue_initial_mech_azimuth: 0.0
         aerial_ue_manual: true
         aerial_ue_mech_tilt: 0.0
@@ -215,7 +194,6 @@ sim:
       ids:
       - 4
     - attributes:
-        aerial_ue_bler_target: 0.1
         aerial_ue_initial_mech_azimuth: 0.0
         aerial_ue_manual: true
         aerial_ue_mech_tilt: 0.0
@@ -224,7 +202,6 @@ sim:
       ids:
       - 3
     - attributes:
-        aerial_ue_bler_target: 0.1
         aerial_ue_initial_mech_azimuth: 0.0
         aerial_ue_manual: true
         aerial_ue_mech_tilt: 0.0
@@ -233,7 +210,6 @@ sim:
       ids:
       - 2
     - attributes:
-        aerial_ue_bler_target: 0.1
         aerial_ue_initial_mech_azimuth: 0.0
         aerial_ue_manual: true
         aerial_ue_mech_tilt: 0.0
